@@ -22745,6 +22745,75 @@ def test_a03_settle_reopens_durable_intake_for_each_selection_origin(project_iss
                         assert r._a03_cleared_scheduler_pair(recovery_clone,runtime) is None
                     recovery_clone.execute("UPDATE project_wakes SET record=? WHERE decision_id=?",
                                            (active.record(),new.decision_id))
+                    # The final recovery is retained with an exact terminal surface HOLD,
+                    # not a delivery candidate even when generic Wake work arrives.
+                    third_txn = SimpleNamespace(connection=recovery_clone, journal=f.journal,
+                        registration=f.registration, continuity_tables=True, owner_decision_tables=False)
+                    third_packet = r._project_packet(third_txn, third)
+                    assert third_packet is not None
+                    third_bound = r._project_a03_brain_request(third_txn, runtime, third_packet)
+                    third_saved = replace(active, browser=recovery.browser,
+                        payload_sha256=third_bound.payload_sha256,
+                        a03_room_anchor_sha256=fresh_anchor.commitment,
+                        delivery_reason=("HOLD", "PROJECT_SURFACE_UNVERIFIED"))
+                    r.Journal._save_continuity_packet(recovery_clone, third_packet)
+                    recovery_clone.execute("INSERT INTO project_wakes VALUES (?,?,?,?)",
+                        (third.decision_id, third_packet.packet_id, None, third_saved.record()))
+                    assert not r._a03_virgin_reservation(third_saved)
+                    assert not r._is_exact_retained_a03_presend(runtime, third_saved)
+                    assert not r._verify_cleared_a03_predecessor_for_retirement(
+                        recovery_clone, runtime, third_packet, third, third_saved)
+                    with pytest.raises(r.RuntimeHold, match="A03_PRESEND_RETAINED_ROW_UNVERIFIED"):
+                        r._reopen_retained_a03_presend_carrier(recovery_clone, runtime, third_packet, third, third_saved)
+                    # An independent generic demand remains eligible. A03 is not reopened.
+                    generic_id = "f"*64
+                    recovery_clone.execute("INSERT INTO decision_demands VALUES (?,?,?)",
+                        (generic_id, "e"*64, json.dumps({"classification":"DECISION_NEEDED",
+                                                         "obligation":r._PROJECT_EF02_OBLIGATION})))
+                    assert r._unreserved_project_demands(recovery_clone, True, through=clear["through"],
+                        project_only=True, cleared_a03_pair=pair).fetchall() == [(generic_id,)]
+                    # Run actual journal validator on the frozen SQLite clone; only the
+                    # private ACL/name boundary is fixture-supplied, not the verifier.
+                    from contextlib import contextmanager
+                    @contextmanager
+                    def clone_snapshot(*_):
+                        yield recovery_clone, True, True, True
+                    with monkeypatch.context() as retirement:
+                        retirement.setattr(f.journal, "_registered_snapshot", clone_snapshot)
+                        retirement.setattr(f.journal, "enrolled_origin", lambda *_, **__: None)
+                        raw_before = recovery_clone.serialize()
+                        fence = []
+                        r._verify_project_journal(runtime, frozen_send_custody=lambda: not fence.append(True))
+                        assert fence == [True] and recovery_clone.serialize() == raw_before
+                        with pytest.raises(r.RuntimeHold, match="SUPERVISOR_DELIVERY_UNRESOLVED"):
+                            r._verify_project_journal(runtime, frozen_send_custody=lambda: False)
+                        with pytest.raises(r.RuntimeHold, match="A03_PRESEND_RETAINED_ROW_UNVERIFIED"):
+                            r._verify_project_journal(runtime, cold_project_start=True,
+                                                      frozen_send_custody=lambda: True)
+                        with pytest.raises(r.RuntimeHold, match="PROJECT_RESERVATION_INVALID"):
+                            replace(third_saved, user_turn_ref="Sentinel_" + "5"*32)
+                        for changed in (
+                            replace(third_saved, delivery_reason=("HOLD", "DRAFT_PRESENT")),
+                            replace(third_saved, native_staging=True),
+                            replace(third_saved, phase="SEND_RESERVED", native_staging=True,
+                                    delivery_reason=None, user_turn_ref="Sentinel_" + "5"*32),
+                            replace(third_saved, payload_sha256="f"*64),
+                            replace(third_saved, a03_room_anchor_sha256="f"*64),
+                            replace(third_saved, phase="SEND_RESERVED", native_staging=True,
+                                    delivery_reason=None),
+                            replace(third_saved, delivery_reason=("UNKNOWN_EFFECT", "PROJECT_USER_TURN_UNVERIFIED")),
+                        ):
+                            with pytest.raises(r.RuntimeHold):
+                                r._reopen_retained_a03_presend_carrier(
+                                    recovery_clone, runtime, third_packet, third, changed,
+                                    retirement_recovery=True)
+                        with pytest.raises(r.RuntimeHold):
+                            r._reopen_retained_a03_presend_carrier(
+                                recovery_clone, runtime, new_packet, new, third_saved,
+                                retirement_recovery=True)
+                        assert recovery_clone.serialize() == raw_before
+                    recovery_clone.execute("DELETE FROM decision_demands WHERE decision_id=?", (generic_id,))
+                    recovery_clone.execute("DELETE FROM project_wakes WHERE decision_id=?", (third.decision_id,))
                     fourth = replace(third,revision=third.revision+":synthetic")
                     r.Journal._record_decision_demand(recovery_clone,f.registration,fourth)
                     with pytest.raises(r.RuntimeHold,match="A03_CLEARED_PREDECESSOR_CONFLICT"):

@@ -13222,9 +13222,10 @@ def _a03_production_rollback_db(runtime):
             _require(registered_acl() == acl, _A03_PRODUCTION_ACL_HOLD)
 
 
-def _is_exact_retained_a03_presend(runtime, saved) -> bool:
+def _is_exact_retained_a03_presend(runtime, saved, *, retirement_recovery: bool = False) -> bool:
+    expected_reason = ("HOLD", "PROJECT_SURFACE_UNVERIFIED") if retirement_recovery else _A03_PRESEND_EXACT_FAILURE
     return (saved.selection == runtime.project
-            and saved.phase == "PRE_SEND" and saved.delivery_reason == _A03_PRESEND_EXACT_FAILURE
+            and saved.phase == "PRE_SEND" and saved.delivery_reason == expected_reason
             and saved.opening and not saved.native_staging and not saved.prior_refs
             and saved.turn_ref is None and saved.user_turn_ref is None and saved.a03_observation_sha256 is None
             and saved._withdrawn_scope is None and saved.a10_virgin_continuation_sha256 is None
@@ -13234,18 +13235,26 @@ def _is_exact_retained_a03_presend(runtime, saved) -> bool:
             and _chrome_digest(saved.a03_native_run_sha256) and _chrome_digest(saved.a03_room_anchor_sha256))
 
 
-def _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved):
+def _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved, *, retirement_recovery: bool = False):
     """Verify retained source ownership and original bytes; this never arms the row."""
     from ai_commerce.production_orchestration.a03_brain_request import render_a03_brain_dot_carrier
 
     failure = "A03_PRESEND_RETAINED_ROW_UNVERIFIED"
-    _require(_is_exact_retained_a03_presend(runtime, saved) and _is_a03_brain_project_packet(packet)
+    _require(_is_exact_retained_a03_presend(runtime, saved, retirement_recovery=retirement_recovery)
+             and _is_a03_brain_project_packet(packet)
              and runtime.journal._current_decision_revision(db, demand.obligation_key) == packet.decision_id,
              failure)
     journal = runtime.journal
     journal._check_decision_source_custody(db, runtime.registration, demand)
     with _a03_production_rollback_db(runtime):
         policy, _, task = _read_project_a03_brain_demand(db, journal, runtime.registration, runtime, demand)
+        if retirement_recovery:
+            # The demand reader above proves the exact final member of the finite
+            # predecessor/recovery lineage. This terminal pre-send HOLD cannot
+            # become a delivery candidate; only frozen Supervisor custody may read it.
+            successor = policy.successor_executor
+            _require(successor is not None and successor.lost_recovery is not None
+                     and not _a03_virgin_reservation(saved), failure)
         _require(policy.delivery_room is not None and saved.a03_room_anchor_sha256 == policy.delivery_room_sha256,
                  failure)
         wire = render_a03_brain_dot_carrier(
@@ -19664,10 +19673,15 @@ def _verify_project_journal(runtime: _RuntimeConfig, *, rebind: bool = False,
                 if _is_a03_brain_project_packet(packet):
                     # Both scopes remain frozen. The custody check is executed
                     # by the protected new source, not by the old Supervisor.
-                    # Only the exact bound historical row gets the read-only
-                    # retirement check. The current row still must reopen.
+                    # The exact bound historical rows stay immutable. A final recovery
+                    # already held before staging can carry its latest diagnostic across
+                    # a same-journal replacement, without becoming eligible for delivery.
                     if not _verify_cleared_a03_predecessor_for_retirement(db, runtime, packet, demand, saved):
-                        _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved)
+                        if frozen and not cold_project_start and saved.delivery_reason == ("HOLD", "PROJECT_SURFACE_UNVERIFIED"):
+                            _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved,
+                                                               retirement_recovery=True)
+                        else:
+                            _reopen_retained_a03_presend_carrier(db, runtime, packet, demand, saved)
                 else:
                     request = _project_request(db, registration, packet, saved,
                                                mismatch_code="PROJECT_RESERVATION_INVALID")
