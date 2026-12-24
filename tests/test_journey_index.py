@@ -329,3 +329,66 @@ def test_direct_creative_projection_exact_readback_no_effects(tmp_path, monkeypa
     serialized = json.dumps(value)
     assert str(tmp_path) not in serialized and scope["authorization_ref"] not in serialized
     assert "raw_response_utf8" not in serialized
+
+
+@pytest.mark.parametrize("outcome,has_candidate", [
+    ("INSUFFICIENT_EVIDENCE", True),
+    ("INSUFFICIENT_EVIDENCE", False),
+    ("NO_SUITABLE_OPPORTUNITY", True),
+])
+def test_direct_nonselect_normalized_artifacts_verified_without_a03(tmp_path, monkeypatch, outcome, has_candidate):
+    from test_production_orchestration import _m00_direct_fixture, _m00_direct_write
+
+    owner, req, _, key, scope = _m00_direct_fixture(tmp_path, monkeypatch)
+    args = dict(**scope, request_sha256=key, job_id=req["job_id"], direct_research=True)
+    # A non-select result may contain usable observations (the actual
+    # prior-seen journey did), or no candidate at all. Both are valid.
+    payload = _m00_synthetic_research_payload(
+        outcome="NO_SUITABLE_OPPORTUNITY" if has_candidate else outcome)
+    payload["outcome"] = outcome
+    path, sha, _ = _m00_direct_write(tmp_path, key, payload=payload)
+    owner.accept_a10_direct_research_result(key, response_path=path, response_sha256=sha)
+    before = _snapshot(tmp_path)
+    pending = inspect_journey(**args)
+    assert pending["stages"]["M00"]["outcome"] == outcome
+    assert pending["stages"]["M00"]["normalized_capture_status"] == "MANIFEST_NOT_OBSERVED"
+    assert "normalized_captures" not in pending["stages"]["M00"]
+    assert "normalized_capture_manifest" not in pending["stages"]["M00"]
+    assert pending["a03"]["request_status"] == outcome
+    assert _snapshot(tmp_path) == before
+
+    result, dispatch = owner.continue_a10_research(key)
+    assert dispatch is None and result["reason"] != "A03_BRIEF_CREATED"
+    before = _snapshot(tmp_path)
+    _forbid_effects(monkeypatch)
+    index = inspect_journey(**args)
+    assert index == inspect_journey(**args)
+    m00 = index["stages"]["M00"]
+    assert m00["normalized_capture_status"] == "VERIFIED_ARTIFACTS"
+    assert m00["outcome"] == outcome and m00["market_research_pass"] == "NOT_ESTABLISHED"
+    assert m00["factual_status"] == "UNVERIFIED" and m00["native_transport"] == "NOT_VERIFIED"
+    assert len(m00["normalized_captures"]) == (1 if has_candidate else 0)
+    for ref in [m00["normalized_capture_manifest"], *m00["normalized_captures"]]:
+        assert before["a10/" + ref["path"]] == ref["raw_sha256"]
+    if has_candidate:
+        assert m00["normalized_captures"][0]["verification_status"] == "BRAIN_RESEARCH_REPORTED_NOT_PROVIDER_VERIFIED"
+    assert index["a03"]["request_status"] == outcome
+    assert "intake_receipt" not in index["a03"]
+    assert index["a03"]["R2"] == index["a03"]["R3"] == "NOT_OBSERVED"
+    assert index["stages"]["M05"]["status"] == "NOT_OBSERVED"
+    assert _snapshot(tmp_path) == before
+    assert inspect_journey(**{**args, "direct_research": False})["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+
+    # A materialized job whose normalized bytes disappear or change must not
+    # be represented as an ordinary pre-materialization partial.
+    if has_candidate:
+        capture = scope["a10_state_dir"] / m00["normalized_captures"][0]["path"]
+        raw = capture.read_bytes()
+        capture.write_bytes(raw + b" ")
+        assert inspect_journey(**args)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+        capture.unlink()
+        assert inspect_journey(**args)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+        capture.write_bytes(raw)
+    manifest = scope["a10_state_dir"] / m00["normalized_capture_manifest"]["path"]
+    manifest.unlink()
+    assert inspect_journey(**args)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
