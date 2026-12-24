@@ -531,9 +531,13 @@ def test_auto_build_c09_and_capability_registry_integration(tmp_path: Path):
     assert pack.components["capability_evidence"]["decision"] == "ALLOW"
 
 
-def test_real_media_e01_and_a08_distribution_handoff_integration(tmp_path: Path):
+def test_real_media_e01_and_a08_distribution_handoff_integration(tmp_path: Path, monkeypatch):
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         pytest.skip("Real media/A06/A08 integration requires ffmpeg and ffprobe")
+    from ai_commerce.distribution import a03_assisted
+    def forbidden(*args, **kwargs):
+        pytest.fail("legacy distribution package reached M7 reader")
+    monkeypatch.setattr(a03_assisted, "inspect_a03_package", forbidden)
 
     # Create a tiny valid PNG for A06 E01 run
     import struct
@@ -1211,6 +1215,117 @@ def test_distribution_package_mismatch_and_tamper_cause_hold():
     assert p_tamp.state == "HOLD"
     assert "DISTRIBUTION_PACKAGE_TAMPERED" in p_tamp.reason_codes
     assert "TAMPERED_HASH" in p_tamp.reason_codes
+
+
+def test_m7_preview_is_not_corruption_or_affiliate_release(tmp_path: Path, monkeypatch):
+    import ai_commerce.affiliate_release.evidence_pack as implementation
+    from ai_commerce.distribution.a03_assisted import export_a03_package
+    def forbidden(*args, **kwargs):
+        pytest.fail("M7 distribution package reached legacy reader")
+    monkeypatch.setattr(implementation, "inspect_package", forbidden)
+    from test_a08_a03_distribution import fixture_source
+
+    source, brief = fixture_source(tmp_path, audio=False)
+    output = tmp_path / "m7-preview"
+    preview = export_a03_package(source, output, channel="tiktok", brief=brief)
+    before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    pack = build_affiliate_release_pack(**standard_bundle(distribution_package=output))
+    assert pack.state == "HOLD"
+    handoff = pack.components["distribution_handoff"]
+    assert handoff == {
+        "present": True,
+        "package_id": preview["package_id"],
+        "package_sha256": preview["package_sha256"],
+        "video_sha256": preview["video_sha256"],
+        "state": "INVALID",
+        "scope_matched": False,
+        "tamper_checked": True,
+        "reason_codes": ["A03_PREVIEW_NOT_AFFILIATE_RELEASE_ELIGIBLE", "A03_PREVIEW_PORTABLE_INTEGRITY_ONLY"],
+    }
+    assert pack.revalidation["hashes_intact"] is True
+    assert "DISTRIBUTION_PACKAGE_TAMPERED" not in pack.reason_codes
+    assert "DISTRIBUTION_HANDOFF_VERIFIED" not in pack.reason_codes
+    assert not any(ref["kind"] == "A08_DISTRIBUTION_PACKAGE" for ref in pack.evidence_refs)
+    assert pack.to_dict()["publication_status"] == "NOT_ATTEMPTED"
+    assert pack.to_dict()["legal_rights_status"] == "UNKNOWN"
+    assert AffiliateReleaseEvidencePack.from_bytes(pack.to_bytes()).state == "HOLD"
+    assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+    # Detached caller data cannot stand in for the strict portable reader.
+    for bare in ((output / "package.json").read_bytes(), json.loads((output / "package.json").read_bytes())):
+        detached = build_affiliate_release_pack(**standard_bundle(distribution_package=bare))
+        value = detached.components["distribution_handoff"]
+        assert detached.state == "HOLD" and value["state"] == "INVALID"
+        assert "A03_PREVIEW_DIRECTORY_REQUIRED" in value["reason_codes"]
+        assert value["tamper_checked"] is False and value["package_id"] is None
+        assert not any(ref["kind"] == "A08_DISTRIBUTION_PACKAGE" for ref in detached.evidence_refs)
+
+    # A corrupted M7 package must still use the ordinary tamper branch.
+    (output / "title.txt").write_bytes(b"tampered")
+    damaged = build_affiliate_release_pack(**standard_bundle(distribution_package=output))
+    assert damaged.state == "HOLD"
+    assert damaged.components["distribution_handoff"]["state"] == "TAMPERED"
+    assert "DISTRIBUTION_PACKAGE_TAMPERED" in damaged.reason_codes
+    assert "A03_PREVIEW_PORTABLE_INTEGRITY_ONLY" not in damaged.reason_codes
+
+
+@pytest.mark.parametrize("problem", ["traversal", "unc", "oversize", "hardlink", "reparse", "malformed", "duplicate", "unknown_schema"])
+def test_a08_marker_rejected_before_either_package_reader(tmp_path: Path, monkeypatch, problem):
+    import os
+    from types import SimpleNamespace
+    import ai_commerce.affiliate_release.evidence_pack as implementation
+    from ai_commerce.distribution import a03_assisted
+    from ai_commerce.e2e.a03_package_bridge import MAX_JSON
+
+    root = tmp_path / "package"
+    root.mkdir()
+    marker = root / "package.json"
+    marker.write_bytes(b'{"schema_version":"A08A03DistributionPackage.v1"}')
+    supplied = root
+    before_lstat = Path.lstat
+    if problem == "traversal":
+        supplied = tmp_path / "missing" / ".." / root.name
+    elif problem == "unc":
+        if os.name != "nt":
+            pytest.skip("Windows UNC path syntax")
+        supplied = Path(r"\\blocked.invalid\share\preview")
+        def guarded_lstat(self, *args, **kwargs):
+            if str(self).startswith("\\\\"):
+                pytest.fail("UNC path reached filesystem inspection")
+            return before_lstat(self, *args, **kwargs)
+        monkeypatch.setattr(Path, "lstat", guarded_lstat)
+    elif problem == "oversize":
+        marker.write_bytes(b" " * (MAX_JSON + 1))
+    elif problem == "hardlink":
+        os.link(marker, tmp_path / "alias.json")
+    elif problem == "reparse":
+        def reparse_lstat(self, *args, **kwargs):
+            info = before_lstat(self, *args, **kwargs)
+            if self == root:
+                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
+            return info
+        monkeypatch.setattr(Path, "lstat", reparse_lstat)
+    elif problem == "malformed":
+        marker.write_bytes(b'{"schema_version":')
+    elif problem == "duplicate":
+        marker.write_bytes(b'{"schema_version":"DistributionPackage.v1","schema_version":"A08A03DistributionPackage.v1"}')
+    elif problem == "unknown_schema":
+        marker.write_bytes(b'{"schema_version":"unknown"}')
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unsafe or malformed marker reached a package reader")
+    monkeypatch.setattr(implementation, "inspect_package", forbidden)
+    monkeypatch.setattr(a03_assisted, "inspect_a03_package", forbidden)
+    before_read_bytes = Path.read_bytes
+    def guarded_read_bytes(self, *args, **kwargs):
+        if self == marker:
+            pytest.fail("marker reached unbounded Path.read_bytes")
+        return before_read_bytes(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+    pack = build_affiliate_release_pack(**standard_bundle(distribution_package=supplied))
+    assert pack.state == "HOLD"
+    assert pack.components["distribution_handoff"]["state"] == "TAMPERED"
+    assert "DISTRIBUTION_PACKAGE_TAMPERED" in pack.reason_codes
 
 
 def test_release_request_object_and_file_read_write_roundtrip(tmp_path: Path):
