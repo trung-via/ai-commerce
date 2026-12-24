@@ -860,3 +860,94 @@ def accept_a03_brain_production_package(
         if load_a04_brain_handoff_receipt(path) != result:
             raise ValueError("A04_BRAIN_RECEIPT_BYTES_MISMATCH")
     return result
+
+
+def inspect_a03_direct_production_package(
+    *, creative_store_root: str | Path, direct_task: dict, observation_sha256: str,
+    r2_sha256: str, package_sha256: str, r3_sha256: str,
+) -> dict:
+    """Read-only DIRECT consumer; identity supplied by the trusted A10/A03 owner.
+
+    This receipt is intentionally distinct from A04BrainAggregateHandoffReceipt:
+    no Wake reservation, browser identity, original native turn, generation or
+    other external effect is verified or authorized here.
+    """
+    from ai_commerce.creative.brain_aggregate import (
+        DIRECT_TASK_SCHEMA, direct_a03_inputs, direct_a03_observation,
+        direct_a03_r2_record, direct_a03_r3_records, parse_aggregate_r2, parse_aggregate_r3,
+    )
+    from ai_commerce.creative.sidecars import CreativeSidecarStore
+
+    if type(direct_task) is not dict or set(direct_task) != {
+        "schema_version", "request", "request_sha256", "a10_request_sha256", "a10_receipt_sha256",
+        "authorization_ref", "transfer_origin", "native_transport", "direct_binding_sha256",
+    }:
+        raise ValueError("A04_DIRECT_TASK_INVALID")
+    key = direct_task["request_sha256"]
+    binding = direct_task["direct_binding_sha256"]
+    for name in ("request_sha256", "a10_request_sha256", "a10_receipt_sha256", "direct_binding_sha256"):
+        _strict_digest(direct_task[name], name)
+    for name, value in (("observation_sha256", observation_sha256), ("r2_sha256", r2_sha256),
+                        ("r3_sha256", r3_sha256), ("package_sha256", package_sha256)):
+        _strict_digest(value, name)
+    task = direct_task["request"]
+    if (type(task) is not dict or task.get("schema_version") != "A03CreativeBrainRequest.v1"
+            or task.get("selection_provenance") is not None
+            or sha256_bytes(canonical_bytes(task)) != key
+            or direct_task["schema_version"] != DIRECT_TASK_SCHEMA
+            or direct_task["transfer_origin"] != "LOCAL_MARK_D_TRANSFER"
+            or direct_task["native_transport"] != "NOT_VERIFIED"
+            or sha256_bytes(canonical_bytes({k: v for k, v in direct_task.items()
+                                             if k != "direct_binding_sha256"})) != binding):
+        raise ValueError("A04_DIRECT_TASK_INVALID")
+    _strict_text(direct_task["authorization_ref"], "authorization_ref")
+    store = CreativeSidecarStore(_safe_local_path(creative_store_root, "creative_store_root"))
+    _require_brain_record(_read_brain_sidecar(store, "brain-direct-task-by-request", key,
+                                             content_addressed=False),
+                          direct_task, "A04_DIRECT_TASK_MISMATCH")
+    _require_brain_record(_read_brain_sidecar(store, "brain-turn-by-request", key, content_addressed=False),
+                          {"direct_binding_sha256": binding, "observation_sha256": observation_sha256},
+                          "A04_DIRECT_OBSERVATION_MISMATCH")
+    observed = _read_brain_sidecar(store, "brain-turn-observations", observation_sha256)
+    if type(observed.get("raw_response_utf8")) is not str:
+        raise ValueError("A04_DIRECT_OBSERVATION_MISMATCH")
+    raw = observed["raw_response_utf8"].encode("utf-8")
+    _require_brain_record(observed, direct_a03_observation(direct_task, raw),
+                          "A04_DIRECT_OBSERVATION_MISMATCH")
+    inputs = direct_a03_inputs(direct_task)
+    r2 = parse_aggregate_r2(raw, **inputs)
+    if r2.outcome != "SELECTED" or r2.developed is None:
+        raise ValueError("A04_DIRECT_SELECTION_REQUIRED")
+    _require_brain_record(_read_brain_sidecar(store, "brain-r2-results", r2_sha256),
+                          direct_a03_r2_record(direct_task, observation_sha256, r2),
+                          "A04_DIRECT_R2_LINEAGE_MISMATCH")
+    # Only the reopened and independently verified R2 permits the R3 parser.
+    parsed_r3 = parse_aggregate_r3(raw, durable_r2_projection=r2, **inputs)
+    pkg, r3 = direct_a03_r3_records(direct_task, observation_sha256, r2_sha256, parsed_r3)
+    actual_pkg = _read_brain_sidecar(store, "brain-production-packages", package_sha256)
+    _require_unexecuted_brain_package(actual_pkg)
+    _require_brain_record(actual_pkg, pkg, "A04_DIRECT_PACKAGE_MISMATCH")
+    _require_brain_record(_read_brain_sidecar(store, "brain-r3-results", r3_sha256),
+                          r3, "A04_DIRECT_R3_LINEAGE_MISMATCH")
+    if r3["package_sha256"] != package_sha256:
+        raise ValueError("A04_DIRECT_PACKAGE_MISMATCH")
+    package, selection, logical_r3_sha, _, _ = parsed_r3
+    body = {
+        "schema_version": "A04DirectReadinessReceipt.v1",
+        "status": "SOURCE_HANDOFF_VERIFIED", "provenance_mode": "LOCAL_MARK_D_TRANSFER",
+        "native_transport": "NOT_VERIFIED", "direct_binding_sha256": binding,
+        "request_sha256": key, "intake_receipt_sha256": task["intake_receipt_sha256"],
+        "a10_request_sha256": direct_task["a10_request_sha256"],
+        "a10_receipt_sha256": direct_task["a10_receipt_sha256"],
+        "observation_sha256": observation_sha256, "response_sha256": sha256_bytes(raw),
+        "r2_sha256": r2_sha256, "r3_sha256": r3_sha256, "package_sha256": package_sha256,
+        "logical_r2_sha256": r2.r2_sha256, "logical_r3_sha256": logical_r3_sha,
+        "concept_id": selection.concept_id, "concept_revision": selection.revision,
+        "concept_digest": selection.concept_digest, "selected_index": r2.selected_index,
+        "scene_count": len(package.scenes), "media_target_count": len(package.media_targets),
+        "factual_status": "UNVERIFIED", "rights_status": "UNKNOWN",
+        "skill_invocation_proof": "UNVERIFIED", "model": "UNKNOWN", "effort": "UNKNOWN",
+        "a04_invoked": False, "media_execution": "NOT_ATTEMPTED", "qa_status": "UNVERIFIED",
+        "semantic_approval": "NOT_ATTEMPTED", "pulse_execution": "NOT_ATTEMPTED",
+    }
+    return {**body, "receipt_id": "a04directreadiness-" + sha256_bytes(canonical_bytes(body))}

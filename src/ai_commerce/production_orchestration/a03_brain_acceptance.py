@@ -7,15 +7,20 @@ It creates no queue, effect reservation, authority, or A04 action.
 import re
 from dataclasses import dataclass, replace
 
-from ai_commerce.creative.brain_aggregate import parse_aggregate_r2, parse_aggregate_r3
+from ai_commerce.core.provenance import canonical_bytes as artifact_bytes
+from ai_commerce.creative.brain_aggregate import (
+    MAX_RESPONSE_BYTES, direct_a03_inputs, direct_a03_observation, direct_a03_r2_record,
+    direct_a03_r3_records, direct_a03_task_record, parse_aggregate_r2, parse_aggregate_r3,
+)
 from ai_commerce.creative.sidecars import CreativeSidecarStore
 from ai_commerce.creative.store import CreativeStore
 from ai_commerce.creative._validation import CreativeValidationError, exact_fields
-from ai_commerce.opportunity.signals.files import local_path
+from ai_commerce.opportunity.core.models import DIRECT_RESEARCH_RECEIPT_SCHEMA
+from ai_commerce.opportunity.signals.files import local_path, read_local
 from ai_commerce.remote.cdp_doorbell import A03BrainDotObservation, A03BrainDotReturn
 
 from .contracts import bytes_digest, canonical_bytes, require
-from .orchestrator import ProductionPipelineOrchestrator
+from .orchestrator import ProductionPipelineOrchestrator, _DIRECT_RESEARCH_REGISTERED
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +39,9 @@ def _store(owner, a10_request_sha256):
     require(type(owner) is ProductionPipelineOrchestrator, "A03_BRAIN_OWNER_REQUIRED")
     status, task = owner.inspect_a03_brain_request(a10_request_sha256)
     require(status == "A03_BRAIN_REQUEST_READY" and task is not None, "A03_BRAIN_INTAKE_REQUIRED")
+    pair = owner._load_committed_a10_research_pair(a10_request_sha256)
+    require(pair is not None and pair[0]["schema_version"] != _DIRECT_RESEARCH_REGISTERED,
+            "A03_BRAIN_NATIVE_ORIGIN_REQUIRED")
     root = local_path(owner._state_dir / "creative")
     return CreativeSidecarStore(CreativeStore(root)), task
 
@@ -267,3 +275,185 @@ def record_a04_brain_readiness(owner, a10_request_sha256, result: A03BrainOwnerR
         "consumer_id": A04_BRAIN_AGGREGATE_CONSUMER_ID, "a04_handoff_receipt_id": receipt.receipt_id,
     })
     return replace(result, a04_readiness=status, a04_readiness_sha256=digest)
+
+
+def _direct_store(owner, a10_request_sha256):
+    """Resolve direct A03 only from exact committed S2 research and owner intake."""
+    require(type(owner) is ProductionPipelineOrchestrator, "A03_BRAIN_OWNER_REQUIRED")
+    grant = owner._grant()
+    pair = owner._load_committed_a10_research_pair(a10_request_sha256)
+    require(pair is not None and pair[0]["schema_version"] == _DIRECT_RESEARCH_REGISTERED,
+            "A03_DIRECT_ORIGIN_REQUIRED")
+    accepted = owner.inspect_a10_research(a10_request_sha256)
+    require(accepted is not None and accepted[0]["schema_version"] == DIRECT_RESEARCH_RECEIPT_SCHEMA
+            and accepted[0]["outcome"] == "SELECT", "A03_DIRECT_RESEARCH_REQUIRED")
+    status, task = owner.inspect_a03_brain_request(a10_request_sha256)
+    require(status == "A03_BRAIN_REQUEST_READY" and task is not None and task.selection_provenance is None,
+            "A03_DIRECT_INTAKE_REQUIRED")
+    root = local_path(owner._state_dir / "creative")
+    store = CreativeSidecarStore(CreativeStore(root))
+    record = direct_a03_task_record(task, a10_request_sha256=a10_request_sha256,
+                                    a10_receipt_sha256=bytes_digest(canonical_bytes(accepted[0])),
+                                    authorization_ref=grant.authorization_ref)
+    return store, record
+
+
+def _direct_path(store, kind, key):
+    # Check the actual target AND every existing ancestor (including the kind
+    # directory), not just the Creative root. Existing reparse/symlink paths
+    # must fail before the incumbent exclusive writer can follow them.
+    return local_path(store._path(kind, key))
+
+
+def _direct_record_bytes(kind, payload):
+    # The original wire is already strictly parsed and bounded by
+    # MAX_RESPONSE_BYTES. Escaping that UTF-8 text inside the observation can
+    # exceed the smaller detached contract envelope bound; use the incumbent
+    # artifact encoder for this one internal content-addressed record.
+    if kind == "brain-turn-observations":
+        raw = payload.get("raw_response_utf8")
+        require(type(raw) is str and 0 < len(raw.encode("utf-8")) <= MAX_RESPONSE_BYTES,
+                "A03_DIRECT_OBSERVATION_INVALID")
+        return artifact_bytes(payload)
+    return canonical_bytes(payload)
+
+
+def _direct_checked_read(store, kind, payload, *, key=None):
+    from ai_commerce.media.generation import _read_brain_sidecar
+    content_addressed = key is None
+    if content_addressed:
+        key = bytes_digest(_direct_record_bytes(kind, payload))
+    _direct_path(store, kind, key)
+    require(_read_brain_sidecar(store, kind, key, content_addressed=content_addressed) == payload,
+            "A03_DIRECT_ARTIFACT_READBACK_MISMATCH")
+    return key
+
+
+def _direct_write_read(store, kind, payload, *, key=None):
+    content_addressed = key is None
+    target = bytes_digest(_direct_record_bytes(kind, payload)) if content_addressed else key
+    _direct_path(store, kind, target)
+    store._save(kind, target, payload)
+    return _direct_checked_read(store, kind, payload, key=key)
+
+
+def _direct_task_readback(store, record):
+    from ai_commerce.media.generation import _read_brain_sidecar
+    _direct_path(store, "brain-direct-task-by-request", record["request_sha256"])
+    saved = _read_brain_sidecar(store, "brain-direct-task-by-request",
+                               record["request_sha256"], content_addressed=False)
+    require(saved == record, "A03_DIRECT_TASK_MISMATCH")
+
+
+def register_a03_direct_task(owner, a10_request_sha256) -> dict:
+    """Trusted local owner only; one immutable task before any reasoning.
+
+    No model/transport/provider action or claim about a performed invocation.
+    A pending task is not authority for a retry of any possibly executed effect.
+    """
+    store, record = _direct_store(owner, a10_request_sha256)
+    task_key = record["request_sha256"]
+    ref_path = _direct_path(store, "brain-turn-by-request", task_key)
+    if ref_path.exists():
+        # Native and direct references share the same immutable occupation slot.
+        from ai_commerce.media.generation import _read_brain_sidecar
+        ref = _read_brain_sidecar(store, "brain-turn-by-request", task_key, content_addressed=False)
+        require(set(ref) == {"direct_binding_sha256", "observation_sha256"}
+                and ref["direct_binding_sha256"] == record["direct_binding_sha256"],
+                "A03_DIRECT_ORIGIN_CONFLICT")
+        # An accepted original cannot retroactively create its missing task proof.
+        _direct_task_readback(store, record)
+        return record
+    _direct_write_read(store, "brain-direct-task-by-request", record, key=task_key)
+    return record
+
+
+def _direct_reference(store, record):
+    from ai_commerce.media.generation import _read_brain_sidecar
+    _direct_path(store, "brain-turn-by-request", record["request_sha256"])
+    ref = _read_brain_sidecar(store, "brain-turn-by-request", record["request_sha256"],
+                             content_addressed=False)
+    require(set(ref) == {"direct_binding_sha256", "observation_sha256"}
+            and ref["direct_binding_sha256"] == record["direct_binding_sha256"],
+            "A03_DIRECT_ORIGIN_CONFLICT")
+    return ref
+
+
+def _resume_direct(store, record, *, read_only=False):
+    from ai_commerce.media.generation import _read_brain_sidecar
+    _direct_task_readback(store, record)
+    ref = _direct_reference(store, record)
+    observation_sha = ref["observation_sha256"]
+    observation = _read_brain_sidecar(store, "brain-turn-observations", observation_sha)
+    require(type(observation.get("raw_response_utf8")) is str, "A03_DIRECT_OBSERVATION_INVALID")
+    raw = observation["raw_response_utf8"].encode("utf-8")
+    require(observation == direct_a03_observation(record, raw), "A03_DIRECT_OBSERVATION_INVALID")
+    inputs = direct_a03_inputs(record)
+    persist = _direct_checked_read if read_only else _direct_write_read
+    try:
+        r2 = parse_aggregate_r2(raw, **inputs)
+    except CreativeValidationError:
+        return A03BrainOwnerReadback("R2_OUTPUT_INVALID_ORIGINAL_RETAINED", observation_sha)
+    # Both parser projections use the *same* raw answer. R3 may not run
+    # until the R2 readback has recovered the exact durable canonical artifact.
+    r2_sha = persist(store, "brain-r2-results", direct_a03_r2_record(record, observation_sha, r2))
+    if r2.outcome != "SELECTED":
+        return A03BrainOwnerReadback(r2.outcome, observation_sha, r2_sha)
+    try:
+        parsed_r3 = parse_aggregate_r3(raw, durable_r2_projection=r2, **inputs)
+    except CreativeValidationError:
+        return A03BrainOwnerReadback("R3_OUTPUT_INVALID_R2_RETAINED", observation_sha, r2_sha)
+    pkg, r3 = direct_a03_r3_records(record, observation_sha, r2_sha, parsed_r3)
+    package_sha = persist(store, "brain-production-packages", pkg)
+    require(package_sha == r3["package_sha256"], "A03_DIRECT_PACKAGE_MISMATCH")
+    r3_sha = persist(store, "brain-r3-results", r3)
+    return A03BrainOwnerReadback("R2_R3_DIRECT_OUTPUT_VERIFIED", observation_sha, r2_sha, r3_sha, package_sha)
+
+
+def accept_a03_direct_result(owner, a10_request_sha256, *, response_path, response_sha256):
+    """Trusted owner transfers exact structured local bytes; no native witness."""
+    store, record = _direct_store(owner, a10_request_sha256)
+    _direct_task_readback(store, record)
+    raw = read_local(local_path(response_path), limit=MAX_RESPONSE_BYTES)
+    require(bytes_digest(raw) == response_sha256, "A03_DIRECT_RESPONSE_HASH_MISMATCH")
+    obs = direct_a03_observation(record, raw)
+    obs_sha = bytes_digest(_direct_record_bytes("brain-turn-observations", obs))
+    ref = {"direct_binding_sha256": record["direct_binding_sha256"], "observation_sha256": obs_sha}
+    task_key = record["request_sha256"]
+    if not _direct_path(store, "brain-turn-by-request", task_key).exists():
+        # Pin the original hash first. A crash before the observation bytes
+        # cannot admit a second response. An exact original local transfer may
+        # finish this storage-only commit; a new model response never can.
+        _direct_write_read(store, "brain-turn-by-request", ref, key=task_key)
+    require(_direct_reference(store, record) == ref, "A03_DIRECT_RESULT_CONFLICT")
+    if _direct_path(store, "brain-turn-observations", obs_sha).exists():
+        require(_direct_checked_read(store, "brain-turn-observations", obs) == obs_sha,
+                "A03_DIRECT_OBSERVATION_INVALID")
+    else:
+        require(_direct_write_read(store, "brain-turn-observations", obs) == obs_sha,
+                "A03_DIRECT_OBSERVATION_INVALID")
+    return _resume_direct(store, record)
+
+
+def resume_a03_direct_result(owner, a10_request_sha256):
+    """Reconcile from original transferred response only; never prompt or recreate it."""
+    store, record = _direct_store(owner, a10_request_sha256)
+    return _resume_direct(store, record)
+
+
+def inspect_a04_direct_readiness(owner, a10_request_sha256):
+    """Independent local source consumer, read-only; never A04/media invocation."""
+    from ai_commerce.media.generation import inspect_a03_direct_production_package
+    from .contracts import OrchestrationError
+    try:
+        store, record = _direct_store(owner, a10_request_sha256)
+        result = _resume_direct(store, record, read_only=True)
+        if result.status != "R2_R3_DIRECT_OUTPUT_VERIFIED":
+            return "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED", result, None
+        receipt = inspect_a03_direct_production_package(
+            creative_store_root=store.creative.root, direct_task=record,
+            observation_sha256=result.observation_sha256,
+            r2_sha256=result.r2_sha256, package_sha256=result.package_sha256, r3_sha256=result.r3_sha256)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, OrchestrationError):
+        return "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED", None, None
+    return "A04_DIRECT_AGGREGATE_READINESS_VERIFIED", result, receipt

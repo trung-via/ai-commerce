@@ -140,3 +140,94 @@ def parse_aggregate_r3(raw, *, durable_r2_projection, **identity):
     _need(all(a.rights_status == "UNKNOWN" and a.source_ref in allowed for a in spec.attributions),
           "A03 unverified package rights attribution")
     return spec, r2.developed, _hash(r3), evidence, hypotheses
+
+
+DIRECT_TASK_SCHEMA = "A03DirectTask.v1"
+DIRECT_OBSERVATION_SCHEMA = "A03DirectObservation.v1"
+DIRECT_R2_SCHEMA = "A03DirectR2Readback.v1"
+DIRECT_PACKAGE_SCHEMA = "A03DirectProductionPackage.v1"
+DIRECT_R3_SCHEMA = "A03DirectR3Readback.v1"
+
+
+def direct_a03_task_record(task, *, a10_request_sha256, a10_receipt_sha256, authorization_ref):
+    """Pure local transfer task, never Wake or provider authority.
+
+    The historically named reservation_id in the aggregate response wire carries
+    this direct task binding only; the persisted records use the distinct name.
+    """
+    require_digest(a10_request_sha256)
+    require_digest(a10_receipt_sha256)
+    require_text(authorization_ref, "A03 local authorization reference")
+    _need(task.selection_provenance is None, "A03 direct cannot adopt an owner assumption")
+    body = {
+        "schema_version": DIRECT_TASK_SCHEMA,
+        "request": task.to_dict(), "request_sha256": task.request_sha256,
+        "a10_request_sha256": a10_request_sha256, "a10_receipt_sha256": a10_receipt_sha256,
+        "authorization_ref": authorization_ref,
+        "transfer_origin": "LOCAL_MARK_D_TRANSFER", "native_transport": "NOT_VERIFIED",
+    }
+    return {**body, "direct_binding_sha256": _hash(body)}
+
+
+def direct_a03_inputs(record):
+    """The pure parser expects the old aggregate wire field names, not native proof."""
+    task = record["request"]
+    return dict(request_sha256=record["request_sha256"],
+                reservation_id=record["direct_binding_sha256"], correlation_id=task["correlation_id"],
+                brief_id=task["brief_id"], brief_sha256=task["brief_sha256"],
+                authorized_source_refs=task["evidence_refs"], concept_count=task["bounds"]["concept_count"])
+
+
+def direct_a03_observation(record, raw):
+    inputs = direct_a03_inputs(record)
+    # Check the binding before occupying the original-response slot. Malformed
+    # or stale envelopes cannot claim a different pending task.
+    parse_brain_wire(raw, **{k: inputs[k] for k in ("request_sha256", "reservation_id", "correlation_id")})
+    return {
+        "schema_version": DIRECT_OBSERVATION_SCHEMA,
+        "request_sha256": record["request_sha256"], "direct_binding_sha256": record["direct_binding_sha256"],
+        "correlation_id": inputs["correlation_id"], "raw_response_utf8": raw.decode("utf-8"),
+        "response_sha256": sha256_bytes(raw),
+        "transfer_origin": "LOCAL_MARK_D_TRANSFER", "native_transport": "NOT_VERIFIED",
+    }
+
+
+def direct_a03_r2_record(record, observation_sha256, r2):
+    return {
+        "schema_version": DIRECT_R2_SCHEMA, "scope": "LOCAL_MARK_D_TRANSFER",
+        "native_transport": "NOT_VERIFIED", "factual_status": "UNVERIFIED",
+        "request_sha256": record["request_sha256"],
+        "direct_binding_sha256": record["direct_binding_sha256"],
+        "intake_receipt_sha256": record["request"]["intake_receipt_sha256"],
+        "observation_sha256": observation_sha256, "response_sha256": r2.original_sha256,
+        "logical_r2_sha256": r2.r2_sha256, "selected_index": r2.selected_index,
+        "candidate_pins": [p.to_dict() for p in r2.candidates],
+        "developed_pin": r2.developed.to_dict() if r2.developed is not None else None,
+        "outcome": r2.outcome, "skills_self_report": list(r2.skills_self_report),
+        "skill_invocation_proof": "UNVERIFIED", "model": "UNKNOWN", "effort": "UNKNOWN",
+        "token_usage": None, "cost": None,
+    }
+
+
+def direct_a03_r3_records(record, observation_sha256, r2_sha256, parsed_r3):
+    package, selected, section_sha, evidence, hypotheses = parsed_r3
+    common = {
+        "request_sha256": record["request_sha256"],
+        "direct_binding_sha256": record["direct_binding_sha256"],
+        "scope": "LOCAL_MARK_D_TRANSFER", "native_transport": "NOT_VERIFIED",
+        "factual_status": "UNVERIFIED", "observation_sha256": observation_sha256,
+        "r2_receipt_sha256": r2_sha256,
+    }
+    pkg = {
+        "schema_version": DIRECT_PACKAGE_SCHEMA, **common,
+        "selected_pin": selected.to_dict(), "spec": package.to_dict(),
+        "evidence_refs": list(evidence), "hypotheses": list(hypotheses),
+        "rights_status": "UNKNOWN", "media": "NOT_GENERATED", "media_qa": "UNVERIFIED",
+        "a04_readiness": "UNVERIFIED",
+    }
+    r3 = {
+        "schema_version": DIRECT_R3_SCHEMA, **common,
+        "logical_r3_sha256": section_sha, "package_sha256": _hash(pkg),
+        "model": "UNKNOWN", "effort": "UNKNOWN", "token_usage": None, "cost": None,
+    }
+    return pkg, r3
