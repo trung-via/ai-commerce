@@ -1,0 +1,426 @@
+"""Offline A03 package preview. The source package and its provenance are immutable."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import tempfile
+from fractions import Fraction
+from pathlib import Path
+
+from ai_commerce.bridge import BridgeStore, CreativeAssetLink, composition_to_render_plan
+from ai_commerce.composition import Canvas, CompositionStore, FrameRate, MediaReference, compose_images
+from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
+from ai_commerce.creative.models import ConceptSelection, ProductionPackageSpec
+from ai_commerce.e2e.service import MIME, E01Error
+from ai_commerce.media import MediaRequest
+from ai_commerce.media.files import MAX_IMAGE_BYTES, copy_and_hash, hash_file, open_regular
+from ai_commerce.media.generation import load_a04_brain_handoff_receipt
+from ai_commerce.operations import ArtifactRegistry, LocalMediaRunner
+from ai_commerce.operations.manifest import strict_json
+from ai_commerce.render import FFmpegRenderer, RenderPlan
+from ai_commerce.render.models import Canvas as RenderCanvas
+
+PACKAGE = "e01/source_package.json"
+REQUEST = "e01/package_request.json"
+MANIFEST = "e01/package_manifest.json"
+OWNER_RECEIPT = "e01/owner_receipt.json"
+MAX_JSON = 1024 * 1024
+ORIGINS = {"HUMAN_SUPPLIED": "LOCAL_IMPORT", "SYNTHETIC_FIXTURE": "SYNTHETIC_FIXTURE"}
+CLAIMS = {
+    "factual_status": "UNVERIFIED", "rights_status": "UNKNOWN",
+    "realization_claim": False, "generation_performed": False,
+    "publication_status": "NOT_ATTEMPTED", "native_witness_reverified": False,
+}
+
+
+def _require(condition, code):
+    if not condition:
+        raise E01Error(code)
+
+
+def _digest(value):
+    _require(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None,
+             "PACKAGE_DIGEST_INVALID")
+    return value
+
+
+def _local(value):
+    p = Path(value)
+    _require(".." not in p.parts and not (p.drive and not p.is_absolute())
+             and not p.drive.startswith("\\\\") and
+             all(":" not in part for part in p.parts[1 if p.anchor else 0:]),
+             "PACKAGE_UNSAFE_PATH")
+    # Check lexical ancestors before normalization and never resolve links.
+    p = p.absolute()
+    for part in (*reversed(p.parents), p):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        _require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400,
+                 "PACKAGE_LINKED_PATH")
+        if part != p:
+            _require(stat.S_ISDIR(info.st_mode), "PACKAGE_NON_DIRECTORY_ANCESTOR")
+    return p
+
+
+def _read(path):
+    with open_regular(_local(path)) as stream:
+        raw = stream.read(MAX_JSON + 1)
+    _require(0 < len(raw) <= MAX_JSON, "PACKAGE_JSON_SIZE")
+    return raw
+
+
+def _canonical(raw):
+    value = strict_json(raw)
+    _require(canonical_bytes(value) == raw, "PACKAGE_NONCANONICAL_JSON")
+    return value
+
+
+def _owner_binding(pkg, raw, receipt_raw, expected):
+    _require(set(pkg) == {
+        "a04_invoked", "direct_import_id", "effort", "evidence_refs", "factual_status", "hypotheses",
+        "media", "media_qa", "model", "native_transport", "production_spec", "provenance",
+        "r2_artifact_sha256", "r3_sha256", "request_sha256", "rights_status", "schema",
+        "selection", "selection_provenance", "skill_invocation_proof",
+    }, "PACKAGE_OWNER_FIELDS")
+    for name in ("direct_import_id", "r2_artifact_sha256", "r3_sha256"):
+        _digest(pkg[name])
+    ConceptSelection.from_dict(pkg["selection"])
+    _require(pkg.get("schema") == "A03OwnerDirectPackage.v1"
+             and pkg.get("provenance") == "OWNER_DIRECT_IMPORT"
+             and pkg.get("native_transport") == "NOT_VERIFIED"
+             and pkg.get("model") == pkg.get("effort") == "UNKNOWN"
+             and pkg.get("skill_invocation_proof") == "UNVERIFIED"
+             and pkg.get("a04_invoked") is False
+             and pkg.get("factual_status") == "UNVERIFIED"
+             and pkg.get("rights_status") == "UNKNOWN",
+             "PACKAGE_OWNER_PROVENANCE_INVALID")
+    if receipt_raw is not None:
+        r = _canonical(receipt_raw)
+        _require(r.get("schema") == "A03OwnerDirectValidationReceipt.v1"
+                 and r.get("status") == "OWNER_DIRECT_VALIDATION_PASS"
+                 and r.get("r3_readback_verified") is True
+                 and r.get("r2_readback_verified") is True
+                 and r.get("native_transport") == "NOT_VERIFIED"
+                 and r.get("a04_invoked") is False
+                 and r.get("media_execution") == "NOT_ATTEMPTED"
+                 and r.get("m00_verified") is False
+                 and r.get("production_journal_written") is False
+                 and r.get("factual_status") == "UNVERIFIED"
+                 and all(r.get(k) == pkg.get(k) for k in (
+                     "request_sha256", "r3_sha256", "r2_artifact_sha256",
+                     "direct_import_id", "provenance", "selection_provenance")),
+                 "PACKAGE_OWNER_RECEIPT_MISMATCH")
+        pin = _digest(r.get("package_sha256"))
+        _require(expected is None or expected == pin, "PACKAGE_OWNER_PIN_MISMATCH")
+        expected = pin
+    _require(_digest(expected) == sha256_bytes(raw), "PACKAGE_BYTES_MISMATCH")
+    return "OWNER_DIRECT_IMPORT"
+
+
+def _package(raw, *, expected=None, owner_raw=None, brain_path=None, brain_id=None):
+    pkg = _canonical(raw)
+    request_sha = _digest(pkg.get("request_sha256"))
+    selection = pkg.get("selection_provenance")
+    _require(selection in (None, "OWNER_ASSUMPTION") and
+             pkg.get("media") == "NOT_GENERATED" and pkg.get("media_qa") == "UNVERIFIED"
+             and pkg.get("factual_status", "UNVERIFIED") == "UNVERIFIED"
+             and pkg.get("rights_status", "UNKNOWN") == "UNKNOWN",
+             "PACKAGE_PREMATURE_CLAIM")
+    if selection == "OWNER_ASSUMPTION":
+        _require(pkg.get("evidence_refs") == [], "PACKAGE_OWNER_ASSUMPTION_EVIDENCE")
+    if pkg.get("schema") == "A03OwnerDirectPackage.v1":
+        _require(brain_path is None and brain_id is None, "PACKAGE_OWNER_NOT_BRAIN")
+        mode = _owner_binding(pkg, raw, owner_raw, expected)
+        spec = ProductionPackageSpec.from_dict(pkg["production_spec"])
+    else:
+        _require(pkg.get("schema_version") == "A03BrainProductionPackage.v1"
+                 and pkg.get("a04_readiness") == "UNVERIFIED"
+                 and owner_raw is None and brain_path is not None and brain_id is not None,
+                 "PACKAGE_BRAIN_RECEIPT_REQUIRED")
+        # Reuse the source consumer's canonical closed receipt reader. This
+        # authenticates binding/identity, not signer custody or a new native turn.
+        receipt = load_a04_brain_handoff_receipt(_local(brain_path))
+        mode = receipt.provenance_mode
+        spec = ProductionPackageSpec.from_dict(pkg["spec"])
+        expected_fields = {"schema_version", "request_sha256", "r2_receipt_sha256",
+                           "observation_sha256", "selected_pin", "spec", "evidence_refs", "hypotheses",
+                           "media", "media_qa", "a04_readiness"}
+        if selection == "OWNER_ASSUMPTION":
+            expected_fields |= {"selection_provenance", "factual_status"}
+        _require(set(pkg) == expected_fields, "PACKAGE_BRAIN_FIELDS")
+        pin = ConceptSelection.from_dict(pkg["selected_pin"])
+        _require(receipt.receipt_id == brain_id
+                 and receipt.package_sha256 == sha256_bytes(raw)
+                 and (expected is None or _digest(expected) == receipt.package_sha256)
+                 and receipt.request_sha256 == request_sha
+                 and receipt.selection_provenance == selection
+                 and receipt.r2_sha256 == pkg.get("r2_receipt_sha256")
+                 and receipt.observation_sha256 == pkg.get("observation_sha256")
+                 and receipt.concept_id == pin.concept_id
+                 and receipt.concept_revision == pin.revision
+                 and receipt.concept_digest == pin.concept_digest
+                 and receipt.brief_id == pin.brief_id
+                 and receipt.brief_sha256 == pin.source_brief_digest
+                 and receipt.scene_count == len(spec.scenes)
+                 and receipt.media_target_count == len(spec.media_targets),
+                 "PACKAGE_BRAIN_RECEIPT_MISMATCH")
+    _require(all(x.rights_status == "UNKNOWN" for x in spec.attributions),
+             "PACKAGE_RIGHTS_UNSUPPORTED")
+    return pkg, spec, mode
+
+
+def _timeline(spec, fps):
+    scenes, start = [], 0
+    for scene in spec.scenes:
+        frames = Fraction(str(scene.duration_seconds)) * fps
+        _require(frames.denominator == 1 and frames > 0, "PACKAGE_NONINTEGRAL_FRAMES")
+        frames = int(frames)
+        scenes.append({"scene_id": scene.scene_id, "order": scene.order,
+                       "start_frame": start, "duration_frames": frames,
+                       "duration_seconds": scene.duration_seconds,
+                       "script_segments": [s.to_dict() for s in spec.script if s.scene_id == scene.scene_id]})
+        start += frames
+    return scenes
+
+
+def _assets(mapping, timeline):
+    _require(type(mapping) is dict and set(mapping) == {s["scene_id"] for s in timeline},
+             "PACKAGE_SCENE_ASSET_SET")
+    sources, paths, hashes = [], set(), set()
+    for scene in timeline:
+        row = mapping[scene["scene_id"]]
+        _require(type(row) is dict and set(row) == {"path", "asset_origin"}
+                 and type(row["path"]) is str and row["asset_origin"] in ORIGINS,
+                 "PACKAGE_ASSET_FIELDS")
+        path = _local(row["path"])
+        mime = MIME.get(path.suffix.lower())
+        _require(mime is not None and path not in paths, "PACKAGE_ASSET_PATH")
+        with open_regular(path) as stream:
+            _require(0 < os.fstat(stream.fileno()).st_size <= MAX_IMAGE_BYTES,
+                     "PACKAGE_ASSET_SIZE")
+            digest, count = copy_and_hash(stream)
+        # compose_images cannot bind different manifests to identical content IDs.
+        _require(digest not in hashes, "PACKAGE_DUPLICATE_ASSET_CONTENT")
+        paths.add(path)
+        hashes.add(digest)
+        sources.append((path, mime, row["asset_origin"], digest, count))
+    return sources
+
+
+def _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
+             owner_sha, brain_id, brain_sha):
+    return {"schema_version": "E01PackageRequest.v1",
+            "package_sha256": sha256_bytes(raw), "request_sha256": pkg["request_sha256"],
+            "provenance_mode": mode, "selection_provenance": pkg.get("selection_provenance"),
+            "owner_receipt_sha256": owner_sha, "a04_handoff_receipt_id": brain_id,
+            "brain_receipt_validation": ("EXISTING_RECEIPT_ID_AND_PACKAGE_BINDING_ONLY"
+                                         if mode == "BRAIN_WITNESSED" else "NOT_APPLICABLE"),
+            "a04_handoff_receipt_sha256": brain_sha, "canvas": canvas.to_dict(),
+            "silence": silence, "audio_plan": spec.audio.to_dict(),
+            "audio_mode": "SILENT_AAC" if silence else "NO_AUDIO_TRACK",
+            "scene_timeline": timeline, "source_assets": source_assets, **CLAIMS}
+
+
+def _render_evidence(renderer, job_id, plan):
+    record = renderer.load(job_id).to_dict()  # actual full ffprobe and decode
+    _require(record["state"] == "SUCCEEDED" and record["output"] is not None
+             and RenderPlan.from_dict(record["plan"]).to_dict() == plan.to_dict(),
+             "PACKAGE_RENDER_MISMATCH")
+    return record
+
+
+def _manifest(request, request_raw, assets, comp, comp_ref, render, renderer):
+    output = render["output"]
+    value = {"schema_version": "E01PackageManifest.v1", "state": "DELIVERED",
+             "package_sha256": request["package_sha256"],
+             "request_sha256": request["request_sha256"],
+             "package_request_sha256": sha256_bytes(request_raw),
+             "provenance_mode": request["provenance_mode"],
+             "selection_provenance": request["selection_provenance"],
+             "a04_handoff_receipt_id": request["a04_handoff_receipt_id"],
+             "brain_receipt_validation": request["brain_receipt_validation"],
+             "scene_timeline": request["scene_timeline"], "audio_mode": request["audio_mode"],
+             "total_duration_seconds": sum(s["duration_frames"] for s in request["scene_timeline"]) / request["canvas"]["fps"],
+             "assets": assets, "composition": {"id": comp.composition_id, "revision": comp.revision,
+             "digest": comp.digest, "ref": comp_ref},
+             "render": {"job_id": render["job_id"], "manifest_sha256": render["record_sha256"],
+                        "manifest_ref": renderer.manifest_ref(render["job_id"])},
+             "video_ref": "video.mp4", "output_sha256": output["sha256"], "output_size_bytes": output["size_bytes"],
+             "video_verification": output["verification"],
+             **CLAIMS}
+    return {**value, "record_sha256": sha256_bytes(canonical_bytes(value))}
+
+
+def _copy_output(root, source, identity):
+    dest = root / "video.mp4"
+    with tempfile.NamedTemporaryFile(dir=root, prefix=".package-video-", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            with open_regular(source) as original:
+                _require(copy_and_hash(original, stream) == identity, "PACKAGE_OUTPUT_CHANGED")
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        _require(hash_file(temp) == identity, "PACKAGE_COPY_CHANGED")
+        # Atomic publication without replacing an incumbent file.
+        if os.name == "nt":
+            temp.rename(dest)  # Windows rename fails if destination exists.
+        else:
+            os.link(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def run_package(package_path, scene_assets, output, *, package_sha256=None, owner_receipt=None,
+                a04_receipt=None, a04_handoff_receipt_id=None, width=1080, height=1920,
+                fps=24, silence=True):
+    """Render only local stills; supply the detached receipt ID from an existing
+    verified A04 consumer. Its package binding is checked, not native reauthentication.
+    """
+    raw = _read(package_path)
+    owner_raw = _read(owner_receipt) if owner_receipt is not None else None
+    brain_raw = _read(a04_receipt) if a04_receipt is not None else None
+    pkg, spec, mode = _package(raw, expected=package_sha256, owner_raw=owner_raw,
+                               brain_path=a04_receipt, brain_id=a04_handoff_receipt_id)
+    canvas = RenderCanvas(width, height, fps)
+    _require(type(silence) is bool, "PACKAGE_AUDIO_INVALID")
+    timeline = _timeline(spec, fps)
+    mapping = strict_json(_read(scene_assets)) if isinstance(scene_assets, (str, Path)) else scene_assets
+    sources = _assets(mapping, timeline)
+    root = _local(output)
+    _require(root != Path(root.anchor) and (not root.exists() or
+             (root.is_dir() and not any(root.iterdir()))), "PACKAGE_OUTPUT_NOT_EMPTY")
+    root.mkdir(parents=True, exist_ok=True)
+    registry = ArtifactRegistry(root / "custody")
+    # This is the exclusive claim for the fresh output root. Losing an identical
+    # content race must not start a second import/render.
+    _require(registry.put_immutable(PACKAGE, raw) is True, "PACKAGE_OUTPUT_NOT_EMPTY")
+    if owner_raw is not None:
+        registry.put_immutable(OWNER_RECEIPT, owner_raw)
+    if brain_raw is not None:
+        ref = f"e01/{a04_handoff_receipt_id}.json"
+        registry.put_immutable(ref, brain_raw)
+        # Bind exact captured receipt bytes, not a second external read.
+        _package(raw, expected=package_sha256, brain_path=registry.safe_path(ref),
+                 brain_id=a04_handoff_receipt_id)
+    runner, bridge = LocalMediaRunner(registry), BridgeStore(registry)
+    refs, assets, source_assets = [], [], []
+    for scene, (path, mime, origin, digest, size) in zip(timeline, sources):
+        imported = runner.import_file(MediaRequest(mode="import", source_path=path, mime_type=mime))
+        record = imported.to_dict()
+        _require(record["state"] == "SUCCEEDED", "PACKAGE_IMPORT_FAILED")
+        artifact = record["result"]["artifact"]
+        _require((artifact["sha256"], artifact["size_bytes"]) == (digest, size),
+                 "PACKAGE_IMPORT_SOURCE_CHANGED")
+        ref = runner.manifest_ref(imported.job_id, imported.attempt)
+        link = CreativeAssetLink.create(prompt=spec.narrative_intention,
+            asset_role=f"scene:{scene['scene_id']}", artifact=artifact, job_id=imported.job_id,
+            attempt=imported.attempt, manifest_record_sha256=record["record_sha256"],
+            manifest_ref=ref, provenance_class=ORIGINS[origin], realization_claim=False)
+        refs.append(MediaReference.from_manifest(record))
+        source_assets.append({"scene_id": scene["scene_id"], "asset_origin": origin, "realization_claim": False,
+                              "sha256": digest, "size_bytes": size})
+        assets.append({**source_assets[-1], "job_id": imported.job_id, "attempt": imported.attempt,
+                       "manifest_ref": ref, "manifest_sha256": record["record_sha256"],
+                       "link_ref": bridge.save(link), "link_id": link.link_id})
+    request = _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
+                       sha256_bytes(owner_raw) if owner_raw else None, a04_handoff_receipt_id,
+                       sha256_bytes(brain_raw) if brain_raw else None)
+    request_raw = canonical_bytes(request)
+    registry.put_immutable(REQUEST, request_raw)
+    comp = compose_images(spec.narrative_intention, [(ref, s["duration_frames"]) for ref, s in zip(refs, timeline)],
+                          canvas=Canvas(width, height, FrameRate(fps, 1)))
+    store = CompositionStore(registry.root)
+    comp = store.save(comp)
+    comp_ref = store.revision_ref(comp.composition_id, comp.revision)
+    plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref)
+    renderer = FFmpegRenderer(registry)
+    rendered = renderer.render(plan).to_dict()
+    _require(rendered["state"] == "SUCCEEDED", "PACKAGE_RENDER_FAILED")
+    render = _render_evidence(renderer, rendered["job_id"], plan)
+    manifest = _manifest(request, request_raw, assets, comp, comp_ref, render, renderer)
+    _copy_output(root, registry.safe_path(render["output"]["ref"]),
+                 (manifest["output_sha256"], manifest["output_size_bytes"]))
+    registry.put_immutable(MANIFEST, canonical_bytes(manifest))
+    return verify_package(root)
+
+
+def verify_package(output):
+    """Reconstruct all bindings and decode the saved MP4; never rerender."""
+    root = _local(output)
+    _require(root.is_dir() and (root / "custody").is_dir(), "PACKAGE_INCOMPLETE")
+    registry = ArtifactRegistry(root / "custody")
+    manifest_raw = _read(registry.safe_path(MANIFEST))
+    manifest = _canonical(manifest_raw)
+    request_raw = _read(registry.safe_path(REQUEST))
+    request = _canonical(request_raw)
+    raw = _read(registry.safe_path(PACKAGE))
+    owner_sha = request["owner_receipt_sha256"]
+    owner_raw = _read(registry.safe_path(OWNER_RECEIPT)) if owner_sha is not None else None
+    brain_id, brain_sha = request["a04_handoff_receipt_id"], request["a04_handoff_receipt_sha256"]
+    brain_path = registry.safe_path(f"e01/{brain_id}.json") if brain_id is not None else None
+    _require((sha256_bytes(owner_raw) if owner_raw is not None else None) == owner_sha
+             and (sha256_bytes(_read(brain_path)) if brain_path else None) == brain_sha,
+             "PACKAGE_RECEIPT_TAMPERED")
+    pkg, spec, mode = _package(raw, expected=request["package_sha256"], owner_raw=owner_raw,
+                               brain_path=brain_path, brain_id=brain_id)
+    canvas = RenderCanvas.from_dict(request["canvas"])
+    timeline = _timeline(spec, canvas.fps)
+    silence = request["silence"]
+    _require(type(silence) is bool and len(manifest["assets"]) == len(timeline)
+             and len(request["source_assets"]) == len(timeline), "PACKAGE_LAYOUT_MISMATCH")
+    runner, bridge = LocalMediaRunner(registry), BridgeStore(registry)
+    refs, assets, source_assets = [], [], []
+    for scene, a in zip(timeline, manifest["assets"]):
+        record = runner.load(a["job_id"], a["attempt"]).to_dict()
+        _require(record["state"] == "SUCCEEDED" and record["request"]["mode"] == "import"
+                 and record["request"]["rights_status"] == "UNKNOWN"
+                 and record["request"]["provider"]["network_required"] is False,
+                 "PACKAGE_ASSET_NOT_SUCCEEDED")
+        artifact = record["result"]["artifact"]
+        ref = runner.manifest_ref(a["job_id"], a["attempt"])
+        link = bridge.load(a["link_ref"])
+        origin = a["asset_origin"]
+        _require(origin in ORIGINS and link.asset_role == f"scene:{scene['scene_id']}"
+                 and link.prompt == spec.narrative_intention and link.provenance_class == ORIGINS[origin]
+                 and link.realization_claim is False and link.job_id == a["job_id"]
+                 and link.attempt == a["attempt"] and link.manifest_ref == ref
+                 and link.manifest_record_sha256 == record["record_sha256"]
+                 and link.artifact_sha256 == artifact["sha256"], "PACKAGE_LINK_MISMATCH")
+        source_assets.append({"scene_id": scene["scene_id"], "asset_origin": origin, "realization_claim": False,
+                              "sha256": artifact["sha256"], "size_bytes": artifact["size_bytes"]})
+        assets.append({**source_assets[-1], "job_id": a["job_id"], "attempt": a["attempt"],
+                       "manifest_ref": ref, "manifest_sha256": record["record_sha256"],
+                       "link_ref": a["link_ref"], "link_id": link.link_id})
+        refs.append(MediaReference.from_manifest(record))
+    expected_request = _request(raw, pkg, spec, mode, canvas, silence, timeline,
+                                source_assets, owner_sha, brain_id, brain_sha)
+    _require(canonical_bytes(expected_request) == request_raw, "PACKAGE_REQUEST_MISMATCH")
+    store = CompositionStore(registry.root)
+    comp = store.load(manifest["composition"]["id"], manifest["composition"]["revision"])
+    expected = compose_images(spec.narrative_intention, [(ref, s["duration_frames"]) for ref, s in zip(refs, timeline)],
+                              canvas=Canvas(canvas.width, canvas.height, FrameRate(canvas.fps, 1)))
+    _require(comp.to_dict() == expected.to_dict(), "PACKAGE_COMPOSITION_MISMATCH")
+    comp_ref = store.revision_ref(comp.composition_id, comp.revision)
+    plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref)
+    renderer = FFmpegRenderer(registry)
+    render = _render_evidence(renderer, manifest["render"]["job_id"], plan)
+    expected_manifest = _manifest(request, request_raw, assets, comp, comp_ref, render, renderer)
+    _require(canonical_bytes(expected_manifest) == manifest_raw
+             and _read(registry.safe_path(MANIFEST)) == manifest_raw
+             and _read(registry.safe_path(REQUEST)) == request_raw
+             and _read(registry.safe_path(PACKAGE)) == raw
+             and (owner_raw is None or _read(registry.safe_path(OWNER_RECEIPT)) == owner_raw)
+             and (brain_path is None or sha256_bytes(_read(brain_path)) == brain_sha),
+             "PACKAGE_MANIFEST_MISMATCH")
+    _require(hash_file(_local(root / "video.mp4")) ==
+             (manifest["output_sha256"], manifest["output_size_bytes"]), "PACKAGE_OUTPUT_MISMATCH")
+    return {**manifest, "ffprobe_full_decode": True, "video": str(root / "video.mp4")}
