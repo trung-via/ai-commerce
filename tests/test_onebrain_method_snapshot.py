@@ -114,12 +114,12 @@ def test_reject_schema_changed_even_with_new_digest(case):
 
 def test_registered_a10_direct_transfer_uses_original_owner_binding(tmp_path, monkeypatch):
     """Synthetic workflow: real registration/readback and wire, never a model call."""
-    from test_a10_direct_research import _fixture
+    from test_production_orchestration import _m00_direct_fixture
     from test_production_orchestration import _m00_synthetic_research_payload
     from ai_commerce.opportunity.core.models import direct_research_binding
     from ai_commerce.production_orchestration.contracts import digest as registration_digest
 
-    owner, request, args, key, scope = _fixture(tmp_path, monkeypatch)
+    owner, request, args, key, scope = _m00_direct_fixture(tmp_path, monkeypatch)
     registration, accepted = owner._load_committed_a10_research_pair(key)
     assert accepted is None
     raw = (args["state_dir"] / request["job_id"] / "research_request.json").read_bytes()

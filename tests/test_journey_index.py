@@ -180,7 +180,7 @@ def test_accepted_m00_nonselect_is_not_a03_intake(tmp_path, monkeypatch, outcome
 
 
 def test_direct_index_explicit_scope_readback_and_capture_refs(tmp_path, monkeypatch):
-    from test_a10_direct_research import _fixture as direct_fixture, _write
+    from test_production_orchestration import _m00_direct_fixture as direct_fixture, _m00_direct_write
     owner, req, _, key, scope = direct_fixture(tmp_path, monkeypatch)
     args = dict(**scope, request_sha256=key, job_id=req["job_id"])
     assert inspect_journey(**args)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
@@ -189,7 +189,7 @@ def test_direct_index_explicit_scope_readback_and_capture_refs(tmp_path, monkeyp
     assert pending["native_transport"] == "NOT_VERIFIED"
     assert pending["stages"]["M00"]["status"] == "NOT_OBSERVED"
     assert pending["a03"]["reasoning_boundary"] == "DIRECT_RESULT_NOT_OBSERVED"
-    path, sha, _ = _write(tmp_path, key)
+    path, sha, _ = _m00_direct_write(tmp_path, key)
     receipt, _ = owner.accept_a10_direct_research_result(key, response_path=path, response_sha256=sha)
     accepted = inspect_journey(**args, direct_research=True)
     assert accepted["stages"]["M00"]["outcome"] == "SELECT"

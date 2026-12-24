@@ -2394,15 +2394,12 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     ):
         mapping = selected["consumer_map"][owner]
         assert consumer in mapping["consumers"]
-        expected_tests = [test_path]
-        if owner == "production-orchestration":
-            expected_tests.append("tests/test_a10_direct_research.py")
-        assert mapping["tests"] == expected_tests
+        assert mapping["tests"] == [test_path]
         entry = next(e for e in selected["groups"] if e["group"] == owner)
         profile = f"mt01-{owner}-tests"
         assert profile in registry
         assert entry["selected_profile"] == entry["binding"]["registered_profile"] == profile
-        assert entry["binding"]["argv"] == ["python", "-m", "pytest", *expected_tests, "-q", "-n", "12"]
+        assert entry["binding"]["argv"] == ["python", "-m", "pytest", test_path, "-q", "-n", "12"]
         assert entry["binding"]["mapping"]["consumers"] == mapping["consumers"]
         assert entry["binding"]["candidate_files"][consumer] == real_tree.files[consumer]
         assert entry["binding"]["candidate_files"][path] == real_tree.files[path]
@@ -2428,7 +2425,7 @@ def test_onebrain_s2_direct_existing_owner_import_closure(real_tree, monkeypatch
     assert {"a10", "production-orchestration", "onebrain-journey-index",
             "onebrain-method-snapshot"} <= set(selected["selected_groups"])
     mapping = selected["consumer_map"]["production-orchestration"]
-    assert mapping["tests"] == ["tests/test_production_orchestration.py", "tests/test_a10_direct_research.py"]
+    assert mapping["tests"] == ["tests/test_production_orchestration.py"]
     assert changed[0] in mapping["closure"]
     binding = next(e["binding"] for e in selected["groups"] if e["group"] == "production-orchestration")
     assert binding["argv"] == real_tree.registry["mt01-production-orchestration-tests"]
