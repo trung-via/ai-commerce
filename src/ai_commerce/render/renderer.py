@@ -179,6 +179,72 @@ class FFmpegRenderer:
             temporary = captured.path.relative_to(self.registry.root).as_posix()
             self.registry._commit(temporary, expected["ref"])
 
+    def mux_local(self, plan: RenderPlan, base: dict, *, wav: tuple[str, str] | None,
+                  burn_srt: tuple[str, str] | None = None) -> dict:
+        """Add only pinned local PCM/caption bytes to a verified still render.
+
+        Never overwrite the base or claim generated speech. Fixed local filenames
+        avoid filter-path interpretation on Windows; no network protocols.
+        """
+        if wav is None and burn_srt is None:
+            raise ValueError("Mux requires audio or burn input")
+        diagnostics = []
+        base_identity = (base["sha256"], base["size_bytes"])
+        base_path = self.registry.safe_path(base["ref"])
+        expect_audio = wav is not None or plan.silence
+        with tempfile.TemporaryDirectory(prefix=".render-mux-", dir=self.registry.root) as temp:
+            directory = Path(temp)
+            runner = ToolRunner(directory, self.timeout, diagnostics)
+            tools = self._detect(self._tools(), runner, silence=expect_audio)
+            verify_mp4(base_path, plan, tools, runner, expected_identity=base_identity)
+            def stage(ref, sha, target):
+                source = self.registry.safe_path(ref)
+                with open_regular(source) as stream, target.open("xb") as dest:
+                    shutil.copyfileobj(stream, dest)
+                if hash_file(target)[0] != sha or hash_file(source)[0] != sha:
+                    raise RenderError("SOURCE_CORRUPT", "Mux source hash mismatch", "MUX")
+            stage(base["ref"], base["sha256"], directory / "base.mp4")
+            argv = [tools["ffmpeg"], "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-n",
+                    "-protocol_whitelist", "file", "-enable_drefs", "0", "-i", "base.mp4"]
+            if wav is not None:
+                stage(*wav, directory / "source.wav")
+                argv += ["-protocol_whitelist", "file", "-f", "wav", "-i", "source.wav"]
+            argv += ["-map", "0:v:0"]
+            if burn_srt is not None:
+                stage(*burn_srt, directory / "captions.srt")
+                argv += ["-vf", "subtitles=filename=captions.srt", "-c:v", self.encoder.encoder,
+                         "-crf", str(self.encoder.crf), "-preset", self.encoder.preset, "-pix_fmt", "yuv420p"]
+            else:
+                argv += ["-c:v", "copy"]
+            if wav is not None:
+                argv += ["-map", "1:a:0", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k"]
+            elif plan.silence:
+                argv += ["-map", "0:a:0", "-c:a", "copy"]
+            else:
+                argv += ["-an"]
+            argv += ["-threads", "1", "-movflags", "+faststart", "-f", "mp4", "mux.mp4"]
+            runner.run(argv, "MUX_LOCAL", cwd=directory)
+            output = verify_mp4(directory / "mux.mp4", plan, tools, runner, expected_audio=expect_audio)
+            for source in (wav, burn_srt):
+                if source is not None and hash_file(self.registry.safe_path(source[0]))[0] != source[1]:
+                    raise RenderError("SOURCE_CORRUPT", "Mux source changed", "MUX")
+            if hash_file(base_path) != base_identity:
+                raise RenderError("SOURCE_CORRUPT", "Mux base changed", "MUX")
+            self._store_file(directory / "mux.mp4", output)
+            return output
+
+    def verify_local_mux(self, plan: RenderPlan, output: dict, *, expected_audio: bool) -> dict:
+        """Reopen the derivative without remux or external effects."""
+        with tempfile.TemporaryDirectory(prefix=".render-mux-check-", dir=self.registry.root) as temp:
+            runner = ToolRunner(Path(temp), self.timeout, [])
+            tools = self._detect(self._tools(), runner, silence=expected_audio)
+            actual = verify_mp4(self.registry.safe_path(output["ref"]), plan, tools, runner,
+                                expected_identity=(output["sha256"], output["size_bytes"]),
+                                expected_audio=expected_audio)
+            if actual != output:
+                raise RenderError("OUTPUT_CORRUPT", "Mux output evidence changed", "REOPEN")
+            return actual
+
     def _finish(self, binding, state, tools, diagnostics, *, output=None, thumbnail=None, error=None):
         raw = canonical_bytes({"commands": diagnostics})
         if len(raw) > MAX_METADATA:

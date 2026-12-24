@@ -2,15 +2,18 @@
   "schema_version": "MT01ComponentOwner.v1",
   "component": "real01-package-bridge",
   "sources": [
-    "src/ai_commerce/e2e/a03_package_bridge.py"
+    "src/ai_commerce/e2e/a03_package_bridge.py",
+    "src/ai_commerce/e2e/package_audio.py"
   ],
   "tests": [
-    "tests/test_a06_a03_package_bridge.py"
+    "tests/test_a06_a03_package_bridge.py",
+    "tests/test_a06_m6_audio_srt_assisted.py"
   ],
   "acs": [
     "REAL01.package-offline-mp4",
     "REAL01.package-provenance-no-fake-effects",
-    "REAL01.package-full-decode-readback"
+    "REAL01.package-full-decode-readback",
+    "REAL01.m6-audio-srt-local-observation"
   ],
   "consumers": [
     "src/ai_commerce/cli.py",
@@ -26,7 +29,10 @@
     "src/ai_commerce/composition/models.py",
     "src/ai_commerce/composition/store.py",
     "src/ai_commerce/render/renderer.py",
-    "src/ai_commerce/render/verify.py"
+    "src/ai_commerce/render/verify.py",
+    "src/ai_commerce/render/process.py",
+    "src/ai_commerce/creative_quality/audio_observation.py",
+    "src/ai_commerce/creative_quality/subtitle_clock_observation.py"
   ],
   "contracts": []
 }
