@@ -636,6 +636,17 @@ def test_direct_kind_reparse_or_symlink_rejected_before_outside_write(direct, tm
     store.root.mkdir(parents=True, exist_ok=True)
     link = store.root / kind
     assert not link.exists()
+
+    def is_test_junction():
+        # Python 3.11 (Windows CI) has no Path.is_junction(). Verify the
+        # actual mount-point reparse tag without following the target.
+        try:
+            info = link.lstat()
+        except FileNotFoundError:
+            return False
+        return bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT)
+
     if os.name == "nt":
         # Junctions generally need no symlink privilege. The fixture creates
         # one exact directory link; it never touches any production tree.
@@ -644,7 +655,7 @@ def test_direct_kind_reparse_or_symlink_rejected_before_outside_write(direct, tm
              "New-Item -ItemType Junction -Path $env:S2_TEST_LINK -Target $env:S2_TEST_TARGET | Out-Null"],
             env={**os.environ, "S2_TEST_LINK": str(link), "S2_TEST_TARGET": str(outside)},
             capture_output=True, text=True)
-        if completed.returncode != 0 or not link.is_junction():
+        if completed.returncode != 0 or not is_test_junction():
             pytest.skip("filesystem does not support test junctions")
     else:
         try:
@@ -665,7 +676,7 @@ def test_direct_kind_reparse_or_symlink_rejected_before_outside_write(direct, tm
     finally:
         # Remove the link itself only, never recursively remove its target.
         if os.name == "nt":
-            assert link.is_junction()
+            assert is_test_junction()
             link.rmdir()
         else:
             assert link.is_symlink()
