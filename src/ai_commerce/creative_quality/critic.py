@@ -314,7 +314,7 @@ def package_preflight_advisory(package, manifest, *, source_brief=None):
         if not ok:
             raise Error(reason)
 
-    need(manifest.get("schema_version") == "E01PackageManifest.v1"
+    need(manifest.get("schema_version") in ("E01PackageManifest.v1", "E01PackageManifest.v2")
          and manifest.get("state") == "DELIVERED"
          and manifest.get("package_sha256") == sha256_bytes(canonical_bytes(package))
          and manifest.get("request_sha256") == package.get("request_sha256")
@@ -327,6 +327,20 @@ def package_preflight_advisory(package, manifest, *, source_brief=None):
     }.items()) and package.get("media") == "NOT_GENERATED" and package.get("media_qa") == "UNVERIFIED"
          and package.get("factual_status", "UNVERIFIED") == "UNVERIFIED"
          and package.get("rights_status", "UNKNOWN") == "UNKNOWN", "package advisory premature claim")
+    assets = manifest.get("assets")
+    if manifest["schema_version"] == "E01PackageManifest.v1":
+        need(not (type(assets) is list and any(type(a) is dict and
+                  ("media_kind" in a or "mime_type" in a) for a in assets)),
+             "package advisory motion schema downgrade")
+    else:
+        need(type(assets) is list and any(type(a) is dict and a.get("media_kind") == "video" for a in assets)
+             and [a.get("scene_id") for a in assets if type(a) is dict] ==
+                 [scene.get("scene_id") for scene in manifest["scene_timeline"]]
+             and all(type(a) is dict and a.get("realization_claim") is False and ((a.get("media_kind") == "video" and a.get("mime_type") == "video/mp4"
+                                          and a.get("asset_origin") in ("HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE", "LOCAL_IMPORTED_PREVIEW")
+                                          and "provider_proof" not in a) or
+                                         (a.get("media_kind") == "image" and a.get("mime_type") in ("image/png", "image/jpeg", "image/webp")))
+                     for a in assets), "package advisory motion source binding")
     owner = package.get("schema") == "A03OwnerDirectPackage.v1"
     direct = package.get("schema_version") == "A03DirectProductionPackage.v1"
     need(owner or direct or package.get("schema_version") == "A03BrainProductionPackage.v1", "package advisory schema")

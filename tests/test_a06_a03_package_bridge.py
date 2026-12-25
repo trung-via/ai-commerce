@@ -635,3 +635,93 @@ def test_provider_origin_invalid_before_import(tmp_path, monkeypatch, problem):
     with pytest.raises(E01Error):
         run_package(package, rows, out, owner_receipt=receipt, width=54, height=96, fps=2, silence=False)
     assert not out.exists()
+
+def _motion_clip(path, *, fps=2, frames=6):
+    import subprocess
+    rgb = b"".join(bytes((i * 31 % 256, 200 - i * 15 % 200, 40)) * 16 * 16
+                   for i in range(frames))
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo",
+                    "-pix_fmt", "rgb24", "-s", "16x16", "-r", str(fps),
+                    "-i", "pipe:0", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-threads", "1", "-an", str(path)], input=rgb, check=True)
+    return path
+
+
+def test_real_mixed_motion_package_and_a08(tmp_path):
+    from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
+    package, receipt, _ = make_owner(tmp_path)
+    assets = stills(tmp_path)
+    clip = _motion_clip(tmp_path / "motion.mp4")
+    assets["s1"] = {"path": str(clip), "asset_origin": "SYNTHETIC_FIXTURE"}
+    srt = tmp_path / "captions.srt"
+    srt.write_bytes(b"1\n00:00:00,000 --> 00:00:02,000\nFixture only\n")
+    out = tmp_path / "mixed"
+    result = run_package(package, assets, out, owner_receipt=receipt, width=64, height=96, fps=2,
+                         silence=False, allow_motion=True, subtitles_srt=srt,
+                         subtitle_origin="SYNTHETIC_FIXTURE")
+    assert result["schema_version"] == "E01PackageManifest.v2"
+    assert result["video_verification"]["frame_count"] == 48
+    import subprocess
+    pixels = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-i",
+        str(out / "video.mp4"), "-frames:v", "6", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    assert len(pixels) == 6 * 64 * 96 * 3
+    reds = [pixels[i * 64 * 96 * 3 + (48 * 64 + 32) * 3] for i in range(6)]
+    assert all(a + 15 < b for a, b in zip(reds, reds[1:]))
+    assert result["video_verification"]["audio"] is None
+    assert result["ffprobe_full_decode"] is True
+    assert result["realization_claim"] is result["generation_performed"] is False
+    assert result["assets"][0]["media_kind"] == "video"
+    assert result["assets"][0]["mime_type"] == "video/mp4"
+    assert result["assets"][0]["sha256"] == sha256_bytes(clip.read_bytes())
+    assert all(a["media_kind"] == "image" for a in result["assets"][1:])
+    assert verify_package(out) == result
+    export = tmp_path / "bundle"
+    bundle = export_a03_package(out, export, channel="tiktok")
+    assert bundle == inspect_a03_package(export, source=out)
+    assert bundle["disclosure"] is None
+    assert bundle["publication_status"] == "NOT_ATTEMPTED"
+    assert b"Original clip audio omitted" in (export / "publish-instructions.md").read_bytes()
+    assert (export / "subtitles.srt").read_bytes() == srt.read_bytes()
+    assert sha256_bytes((export / "video.mp4").read_bytes()) == result["output_sha256"]
+    # A portable copy cannot become a v1 still or a provider-attested motion
+    # asset merely by relabeling and recomputing the outer digest.
+    from ai_commerce.creative_quality.critic import package_preflight_advisory, Error
+    manifest = json.loads((export / "e01" / "package_manifest.json").read_bytes())
+    for changed in ({**manifest, "schema_version": "E01PackageManifest.v1"},
+                    {**manifest, "assets": [{**manifest["assets"][0], "asset_origin": "PROVIDER_GENERATED"},
+                                            *manifest["assets"][1:]]}):
+        changed["record_sha256"] = sha256_bytes(canonical_bytes(
+            {k: v for k, v in changed.items() if k != "record_sha256"}))
+        with pytest.raises(Error, match="motion"):
+            package_preflight_advisory(json.loads(package.read_bytes()), changed)
+    # Confirm exact asset binding, not just output video digest.
+    from ai_commerce.operations import ArtifactRegistry, LocalMediaRunner
+    registry = ArtifactRegistry(out / "custody")
+    artifact = LocalMediaRunner(registry).load(result["assets"][0]["job_id"],
+                                               result["assets"][0]["attempt"]).to_dict()["result"]["artifact"]
+    copied = registry.safe_path(artifact["path"])
+    copied.write_bytes(copied.read_bytes() + b"tamper")
+    from ai_commerce.operations.errors import ArtifactCorruptError
+    with pytest.raises(ArtifactCorruptError, match="recorded SHA256/size"):
+        verify_package(out)
+
+
+@pytest.mark.parametrize("mode", ["no-opt-in", "provider-proof", "short", "wrong-fps"])
+def test_motion_package_rejects_invalid_source(tmp_path, mode):
+    package, receipt, _ = make_owner(tmp_path)
+    assets = stills(tmp_path)
+    clip = _motion_clip(tmp_path / "motion.mp4", frames=5 if mode == "short" else 6,
+                        fps=3 if mode == "wrong-fps" else 2)
+    assets["s1"] = {"path": str(clip), "asset_origin": "SYNTHETIC_FIXTURE"}
+    if mode == "provider-proof":
+        assets["s1"] = {"path": str(clip), "asset_origin": "PROVIDER_GENERATED", "provider_proof": {}}
+    out = tmp_path / "rejected"
+    with pytest.raises(E01Error, match={
+        "no-opt-in": "PACKAGE_ASSET_PATH", "provider-proof": "FLOW_PROVIDER_PROOF_REQUIRED",
+        "short": "PACKAGE_RENDER_FAILED", "wrong-fps": "PACKAGE_RENDER_FAILED",
+    }[mode]):
+        run_package(package, assets, out, owner_receipt=receipt, width=64, height=96, fps=2,
+                    silence=False, allow_motion=mode != "no-opt-in")
+    assert not (out / "video.mp4").exists()
+    if mode in ("no-opt-in", "provider-proof"):
+        assert not out.exists()

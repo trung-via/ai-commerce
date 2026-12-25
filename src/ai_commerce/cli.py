@@ -150,7 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--full-decode", action="store_true",
                              help="Explicit flag; A05 verifier always full-decodes")
 
-    package_run = e01_commands.add_parser("run-package", help="Render an exact A03 package from labeled local stills")
+    package_run = e01_commands.add_parser("run-package", help="Render an exact A03 package from labeled local media")
+    package_run.add_argument("--motion", action="store_true", help="Opt in to whole exact-timing local MP4 scenes; source audio omitted")
     package_run.add_argument("--package", type=Path, required=True)
     package_run.add_argument("--package-sha256", help="Expected original package file SHA256 (required without a detached receipt)")
     package_run.add_argument("--owner-receipt", type=Path, help="Existing detached A03 owner validation receipt")
@@ -476,7 +477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      width=args.width, height=args.height, fps=args.fps, silence=args.silence,
                                      audio_wav=args.audio_wav, audio_origin=args.audio_origin,
                                      subtitles_srt=args.subtitles_srt, subtitle_mode=args.subtitle_mode,
-                                     subtitle_origin=args.subtitle_origin)
+                                     subtitle_origin=args.subtitle_origin, allow_motion=args.motion)
             elif args.e01_command == "verify-package":
                 from ai_commerce.e2e.a03_package_bridge import verify_package
                 result = verify_package(args.run)
