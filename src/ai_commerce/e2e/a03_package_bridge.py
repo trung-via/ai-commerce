@@ -10,7 +10,8 @@ from fractions import Fraction
 from pathlib import Path
 
 from ai_commerce.bridge import BridgeStore, CreativeAssetLink, composition_to_render_plan
-from ai_commerce.composition import Canvas, CompositionStore, FrameRate, MediaReference, compose_images
+from ai_commerce.composition import (Canvas, CompositionStore, FrameRate, MediaReference, SceneItem,
+                                     Track, compose_images, create_composition)
 from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
 from ai_commerce.creative.models import ConceptSelection, ProductionPackageSpec
 from ai_commerce.e2e.service import MIME, E01Error
@@ -468,7 +469,8 @@ def _provider_pin_values(proof):
     return {kind: proof[f"{kind}_sha256"] for kind in _PROOF_KINDS}
 
 
-def _assets(mapping, timeline, canvas):
+def _assets(mapping, timeline, canvas, *, allow_motion=False):
+    _require(type(allow_motion) is bool, "PACKAGE_MOTION_INVALID")
     _require(type(mapping) is dict and set(mapping) == {s["scene_id"] for s in timeline},
              "PACKAGE_SCENE_ASSET_SET")
     sources, paths, hashes = [], set(), {}
@@ -479,7 +481,7 @@ def _assets(mapping, timeline, canvas):
                                    if row["asset_origin"] == "PROVIDER_GENERATED" else {"path", "asset_origin"})
                  and type(row["path"]) is str, "PACKAGE_ASSET_FIELDS")
         path = _local(row["path"])
-        mime = MIME.get(path.suffix.lower())
+        mime = "video/mp4" if path.suffix.lower() == ".mp4" and allow_motion else MIME.get(path.suffix.lower())
         _require(mime is not None, "PACKAGE_ASSET_PATH")
         with open_regular(path) as stream:
             _require(0 < os.fstat(stream.fileno()).st_size <= MAX_IMAGE_BYTES,
@@ -508,9 +510,36 @@ def _assets(mapping, timeline, canvas):
     return sources
 
 
+def _typed_assets(refs, source_assets, assets):
+    motion = any(ref.artifact["kind"] == "video" for ref in refs)
+    if motion:
+        for ref, source, asset in zip(refs, source_assets, assets):
+            typed = {"media_kind": ref.artifact["kind"], "mime_type": ref.artifact["mime_type"]}
+            source.update(typed)
+            asset.update(typed)
+    return motion
+
+
+def _composition(spec, refs, timeline, canvas, motion):
+    if not motion:
+        return compose_images(spec.narrative_intention,
+                              [(ref, scene["duration_frames"]) for ref, scene in zip(refs, timeline)],
+                              canvas=canvas)
+    media = {}
+    items = []
+    for index, (ref, scene) in enumerate(zip(refs, timeline), 1):
+        _require(ref.artifact_id not in media or media[ref.artifact_id] == ref, "PACKAGE_MEDIA_CONFLICT")
+        media[ref.artifact_id] = ref
+        items.append(SceneItem(f"scene-{index}", ref.artifact["kind"], scene["start_frame"],
+                               scene["duration_frames"], ref.artifact_id))
+    return create_composition(spec.narrative_intention, canvas=canvas,
+                              tracks=(Track("visual", tuple(items)),), media=tuple(media.values()))
+
+
 def _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
              owner_sha, brain_id, brain_sha, audio_binding=None, direct_raw=None):
-    value = {"schema_version": "E01PackageRequest.v1",
+    motion = any(a.get("media_kind") == "video" for a in source_assets)
+    value = {"schema_version": "E01PackageRequest.v2" if motion else "E01PackageRequest.v1",
             "package_sha256": sha256_bytes(raw), "request_sha256": pkg["request_sha256"],
             "provenance_mode": mode, "selection_provenance": pkg.get("selection_provenance"),
             "owner_receipt_sha256": owner_sha, "a04_handoff_receipt_id": brain_id,
@@ -541,7 +570,8 @@ def _render_evidence(renderer, job_id, plan):
 
 def _manifest(request, request_raw, assets, comp, comp_ref, render, renderer, mux=None):
     output = render["output"] if mux is None else mux["output"]
-    value = {"schema_version": "E01PackageManifest.v1", "state": "DELIVERED",
+    value = {"schema_version": "E01PackageManifest.v2" if request["schema_version"] == "E01PackageRequest.v2"
+             else "E01PackageManifest.v1", "state": "DELIVERED",
              "package_sha256": request["package_sha256"],
              "request_sha256": request["request_sha256"],
              "package_request_sha256": sha256_bytes(request_raw),
@@ -607,8 +637,8 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
                 a04_receipt=None, a04_handoff_receipt_id=None, width=1080, height=1920,
                 fps=24, silence=True, audio_wav=None, audio_origin=None, subtitles_srt=None,
                 subtitle_mode="sidecar", subtitle_origin=None,
-                direct_owner=None, direct_a10_request_sha256=None):
-    """Render only local stills; supply the detached receipt ID from an existing
+                direct_owner=None, direct_a10_request_sha256=None, allow_motion=False):
+    """Render local stills or explicitly enabled whole MP4 clips; supply the detached receipt ID from an existing
     verified A04 consumer. Its package binding is checked, not native reauthentication.
     """
     raw = _read(package_path)
@@ -623,7 +653,7 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
     _require(type(silence) is bool, "PACKAGE_AUDIO_INVALID")
     timeline = _timeline(spec, fps)
     mapping = strict_json(_read(scene_assets)) if isinstance(scene_assets, (str, Path)) else scene_assets
-    sources = _assets(mapping, timeline, canvas)
+    sources = _assets(mapping, timeline, canvas, allow_motion=allow_motion)
     root = _local(output)
     _require(root != Path(root.anchor) and (not root.exists() or
              (root.is_dir() and not any(root.iterdir()))), "PACKAGE_OUTPUT_NOT_EMPTY")
@@ -683,17 +713,17 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
         assets.append({**source_assets[-1], "job_id": imported.job_id, "attempt": imported.attempt,
                        "manifest_ref": ref, "manifest_sha256": record["record_sha256"],
                        "link_ref": bridge.save(link), "link_id": link.link_id})
+    motion = _typed_assets(refs, source_assets, assets)
     request = _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
                        sha256_bytes(owner_raw) if owner_raw else None, a04_handoff_receipt_id,
                        sha256_bytes(brain_raw) if brain_raw else None, audio_binding, direct_raw)
     request_raw = canonical_bytes(request)
     registry.put_immutable(REQUEST, request_raw)
-    comp = compose_images(spec.narrative_intention, [(ref, s["duration_frames"]) for ref, s in zip(refs, timeline)],
-                          canvas=Canvas(width, height, FrameRate(fps, 1)))
+    comp = _composition(spec, refs, timeline, Canvas(width, height, FrameRate(fps, 1)), motion)
     store = CompositionStore(registry.root)
     comp = store.save(comp)
     comp_ref = store.revision_ref(comp.composition_id, comp.revision)
-    plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref)
+    plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref, allow_motion=motion)
     renderer = FFmpegRenderer(registry)
     rendered = renderer.render(plan).to_dict()
     _require(rendered["state"] == "SUCCEEDED", "PACKAGE_RENDER_FAILED")
@@ -799,16 +829,16 @@ def verify_package(output, *, direct_owner=None):
         refs.append(MediaReference.from_manifest(record))
     audio_binding = m6.reopen(registry, timeline, canvas.fps, request["audio_binding"]) if "audio_binding" in request else None
     _require(audio_binding is None or audio_binding["audio_clock_only"] or not silence, "M6_AUDIO_BASE_MISMATCH")
+    motion = _typed_assets(refs, source_assets, assets)
     expected_request = _request(raw, pkg, spec, mode, canvas, silence, timeline,
                                 source_assets, owner_sha, brain_id, brain_sha, audio_binding, direct_raw)
     _require(canonical_bytes(expected_request) == request_raw, "PACKAGE_REQUEST_MISMATCH")
     store = CompositionStore(registry.root)
     comp = store.load(manifest["composition"]["id"], manifest["composition"]["revision"])
-    expected = compose_images(spec.narrative_intention, [(ref, s["duration_frames"]) for ref, s in zip(refs, timeline)],
-                              canvas=Canvas(canvas.width, canvas.height, FrameRate(canvas.fps, 1)))
+    expected = _composition(spec, refs, timeline, Canvas(canvas.width, canvas.height, FrameRate(canvas.fps, 1)), motion)
     _require(comp.to_dict() == expected.to_dict(), "PACKAGE_COMPOSITION_MISMATCH")
     comp_ref = store.revision_ref(comp.composition_id, comp.revision)
-    plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref)
+    plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref, allow_motion=motion)
     renderer = FFmpegRenderer(registry)
     render = _render_evidence(renderer, manifest["render"]["job_id"], plan)
     mux = None

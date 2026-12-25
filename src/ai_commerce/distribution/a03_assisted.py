@@ -66,6 +66,12 @@ def _text_files(platform, surface, account, selection, manifest):
         "Review e01/bq02a_preflight.json and any subtitles.srt. No posting, product claims, "
         "provider eligibility or release authority is established by this bundle.\n"
     )
+    if manifest.get("schema_version") == "E01PackageManifest.v2":
+        instruction += ("\n## Local motion preview\n"
+                        "Contains imported whole MP4 clip(s). Original clip audio omitted; "
+                        "any soundtrack is separately bound local PCM or silence. "
+                        "Clip origin is not provider-generation proof or verified product footage. "
+                        "Technical full decode does not establish semantic motion or creative quality.\n")
     disclosure = _provider_disclosure(manifest)
     if disclosure is not None:
         instruction += ("\n## AI-generated visual disclosure checklist\n"
