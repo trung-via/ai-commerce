@@ -131,6 +131,12 @@ CONSUMER_ROUTES = MappingProxyType({
         "ai_commerce.production_runtime.attended_worker:receive_a04_pulse_handoff",
         "src/ai_commerce/production_runtime/attended_worker.py",
     ),
+    "a03-direct-to-a04": ("ai_commerce.media.generation:inspect_a03_direct_production_package",
+                          "src/ai_commerce/media/generation.py"),
+    "a04-direct-to-e01": ("ai_commerce.e2e.a03_package_bridge:run_package",
+                          "src/ai_commerce/e2e/a03_package_bridge.py"),
+    "e01-direct-to-a08": ("ai_commerce.distribution.a03_assisted:export_a03_package",
+                          "src/ai_commerce/distribution/a03_assisted.py"),
 })
 
 ROUTE_OUTPUT_CONTRACTS = MappingProxyType({
@@ -138,6 +144,9 @@ ROUTE_OUTPUT_CONTRACTS = MappingProxyType({
     "a03-creative-brief": "ContentBrief.v0.1",
     "a04-media-preparation": "A03CreativeProductionPackage.v1",
     "a04-to-pulse-offline": "A04PulseOfflineHandoffPacket.v1",
+    "a03-direct-to-a04": "A03DirectProductionPackage.v1",
+    "a04-direct-to-e01": "A04DirectReadinessReceipt.v1",
+    "e01-direct-to-a08": "E01PackageManifest.v1",
 })
 
 # P1/R4/W2 execute only these deterministic local edges. P0 routes remain snapshots.
@@ -145,6 +154,9 @@ LOCAL_ROUTES = MappingProxyType({
     "a10-m05-to-a03": ("A10.M05", "a03-creative-brief"),
     "a03-to-a04": ("A03.creative", "a04-media-preparation"),
     "a04-to-pulse-offline": ("A04.pulse_handoff", "a04-to-pulse-offline"),
+    "a03-direct-to-a04": ("A03.direct_creative", "a03-direct-to-a04"),
+    "a04-direct-to-e01": ("A04.direct_readiness", "a04-direct-to-e01"),
+    "e01-direct-to-a08": ("E01.direct_local", "e01-direct-to-a08"),
 })
 
 
@@ -154,7 +166,7 @@ class _Record:
     def to_dict(self) -> dict:
         value = asdict(self)
         # Preserve original P0/P1 wire bytes/digests, including nested records.
-        for name in ("spec", "receipt", "pulse_handoff"):
+        for name in ("spec", "receipt", "pulse_handoff", "direct_handoff"):
             child = getattr(self, name, None)
             if isinstance(child, _Record):
                 value[name] = child.to_dict()
@@ -165,6 +177,8 @@ class _Record:
                 del value["package_handoff"]
             if self.pulse_handoff is None:
                 del value["pulse_handoff"]
+            if self.direct_handoff is None:
+                del value["direct_handoff"]
         if type(self) is ProductionStageReceipt and not self.spec.has_local_handoff:
             if self.outcome == "SUCCESS":
                 del value["outcome"]
@@ -185,7 +199,7 @@ class _Record:
     def from_dict(cls, value: object) -> Self:
         names = {f.name for f in fields(cls)}
         # P1/R4/W2 extensions have defaults so original P0/P1 detached records still load.
-        optional = names & {"local_handoff", "package_handoff", "pulse_handoff", "outcome", "artifact_ref"}
+        optional = names & {"local_handoff", "package_handoff", "pulse_handoff", "direct_handoff", "outcome", "artifact_ref"}
         require(type(value) is dict and names - optional <= set(value) <= names, "CONTRACT_FIELDS")
         args = dict(value)
         nested = {
@@ -195,6 +209,7 @@ class _Record:
             "local_handoff": LocalHandoff,
             "package_handoff": A03PackageHandoff,
             "pulse_handoff": A04PulseHandoff,
+            "direct_handoff": DirectLocalHandoff,
         }
         for key, kind in nested.items():
             if key in args and args[key] is not None:
@@ -387,6 +402,39 @@ class A04PulseHandoff(_Record):
 
 
 @dataclass(frozen=True, kw_only=True)
+class DirectLocalHandoff(_Record):
+    """Pinned producer bytes and predecessor receipt of one direct local edge."""
+    journey_id: str
+    cycle_id: str
+    job_id: str
+    source_sha: str
+    route_id: str
+    a10_request_sha256: str
+    package_sha256: str
+    producer_ref: str
+    producer_sha256: str
+    predecessor_key: str | None
+    predecessor_receipt_sha256: str | None
+    intent_sha256: str
+
+    def __post_init__(self) -> None:
+        require(type(self.route_id) is str and self.route_id in {"a03-direct-to-a04", "a04-direct-to-e01", "e01-direct-to-a08"},
+                "LOCAL_ROUTE_MISMATCH")
+        LocalAuthorization(journey_id=self.journey_id, cycle_id=self.cycle_id, job_id=self.job_id,
+                           source_sha=self.source_sha, authorization_ref="binding", route_id=self.route_id)
+        _text(self.producer_ref)
+        for value in (self.a10_request_sha256, self.package_sha256, self.producer_sha256,
+                      self.intent_sha256):
+            _hash(value)
+        if self.route_id == "a03-direct-to-a04":
+            require(self.predecessor_key is None and self.predecessor_receipt_sha256 is None
+                    and self.producer_sha256 == self.package_sha256, "DIRECT_PREDECESSOR_MISMATCH")
+        else:
+            _hash(self.predecessor_key)
+            _hash(self.predecessor_receipt_sha256)
+
+
+@dataclass(frozen=True, kw_only=True)
 class RouteAuthorization(_Record):
     route_id: str
     consumer_id: str
@@ -416,12 +464,14 @@ class StageSpec(_Record):
     provenance: Provenance
     authorization: RouteAuthorization
     output_contract: Literal[
-        "ContentBrief.v0.1", "A03CreativeProductionPackage.v1", "A04PulseOfflineHandoffPacket.v1"
+        "ContentBrief.v0.1", "A03CreativeProductionPackage.v1", "A04PulseOfflineHandoffPacket.v1",
+        "A03DirectProductionPackage.v1", "A04DirectReadinessReceipt.v1", "E01PackageManifest.v1", "E01PackageManifest.v2"
     ] = "ContentBrief.v0.1"
     schema_version: Literal["StageSpec.v1"] = "StageSpec.v1"
     local_handoff: LocalHandoff | None = None
     package_handoff: A03PackageHandoff | None = None
     pulse_handoff: A04PulseHandoff | None = None
+    direct_handoff: DirectLocalHandoff | None = None
 
     @property
     def has_local_handoff(self) -> bool:
@@ -429,6 +479,7 @@ class StageSpec(_Record):
             self.local_handoff is not None
             or self.package_handoff is not None
             or self.pulse_handoff is not None
+            or self.direct_handoff is not None
         )
 
     def __post_init__(self) -> None:
@@ -444,12 +495,15 @@ class StageSpec(_Record):
         auth = self.authorization
         require((auth.route_id, auth.consumer_id, auth.consumer_path) ==
                 (self.route_id, self.consumer_id, self.consumer_path), "ROUTE_AUTHORIZATION_MISMATCH")
-        require(type(self.output_contract) is str and self.output_contract == ROUTE_OUTPUT_CONTRACTS[self.route_id],
+        require(type(self.output_contract) is str and (self.output_contract == ROUTE_OUTPUT_CONTRACTS[self.route_id]
+                or self.route_id == "e01-direct-to-a08" and self.output_contract == "E01PackageManifest.v2"),
                 "OUTPUT_CONTRACT")
         handoff_count = sum(
-            h is not None for h in (self.local_handoff, self.package_handoff, self.pulse_handoff)
+            h is not None for h in (self.local_handoff, self.package_handoff, self.pulse_handoff, self.direct_handoff)
         )
         require(handoff_count <= 1, "HANDOFF_CONFLICT")
+        if self.route_id in {"a03-direct-to-a04", "a04-direct-to-e01", "e01-direct-to-a08"}:
+            require(self.direct_handoff is not None, "LOCAL_HANDOFF_REQUIRED")
         if self.local_handoff is not None:
             require(type(self.local_handoff) is LocalHandoff, "LOCAL_HANDOFF_REQUIRED")
             require((self.stage_id, self.route_id) == LOCAL_ROUTES[self.local_handoff.route_id]
@@ -471,6 +525,11 @@ class StageSpec(_Record):
         if self.pulse_handoff is not None:
             require(type(self.pulse_handoff) is A04PulseHandoff, "LOCAL_HANDOFF_REQUIRED")
             require((self.stage_id, self.route_id) == LOCAL_ROUTES[self.pulse_handoff.route_id],
+                    "LOCAL_ROUTE_MISMATCH")
+            require(auth.scope == "SOURCE_ONLY_LOCAL", "AUTHORIZATION_SCOPE")
+        if self.direct_handoff is not None:
+            require(type(self.direct_handoff) is DirectLocalHandoff, "LOCAL_HANDOFF_REQUIRED")
+            require((self.stage_id, self.route_id) == LOCAL_ROUTES[self.direct_handoff.route_id],
                     "LOCAL_ROUTE_MISMATCH")
             require(auth.scope == "SOURCE_ONLY_LOCAL", "AUTHORIZATION_SCOPE")
 
