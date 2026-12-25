@@ -268,6 +268,17 @@ class ProductEvidencePack:
         return self.to_dict()["publication_status"]
 
 
+def project_product_advisory(raw: bytes) -> dict:
+    """Exact local A12 bytes and subject, not product/commerce authority."""
+    pack = ProductEvidencePack.from_bytes(raw)
+    listing = pack.listing
+    return {"pack_id": pack.pack_id, "pack_sha256": sha256_bytes(raw),
+            "subject": pack.subject, "source": pack.source,
+            "listing": {key: listing[key] for key in (
+                "marketplace", "seller_key", "listing_key", "title", "listing_url", "sku", "gtin", "variant_attributes")},
+            "verification_scope": "LOCAL_BYTES_HASH_AND_REPLAY_ONLY"}
+
+
 def build_evidence_pack(
     snapshot: ProductListingSnapshot,
     *,

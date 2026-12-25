@@ -231,6 +231,12 @@ def direct_a03_r3_records(record, observation_sha256, r2_sha256, parsed_r3):
         "rights_status": "UNKNOWN", "media": "NOT_GENERATED", "media_qa": "UNVERIFIED",
         "a04_readiness": "UNVERIFIED",
     }
+    # Never source editorial text or A12 subject from the model response.
+    if record["request"].get("selection_provenance") == "OWNER_ASSUMPTION":
+        brief = record["request"]["brief"]
+        for key in ("owner_editorial", "product_advisory"):
+            if key in brief:
+                pkg[key] = brief[key]
     r3 = {
         "schema_version": DIRECT_R3_SCHEMA, **common,
         "logical_r3_sha256": section_sha, "package_sha256": _hash(pkg),
