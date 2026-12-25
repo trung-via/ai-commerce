@@ -138,6 +138,102 @@ def _project_direct_creative(owner, request_sha256: str, production: Path, proje
                            "R2": "UNKNOWN", "R3": "UNKNOWN",
                            "a04_readiness": {"status": "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"}})
 
+def _project_direct_no_suitable(owner, candidate, job: Path, a10: Path, receipt, raw,
+                                manifest, stages: dict) -> None:
+    """Verify terminal owner evidence without an A03 receipt or new dispatch."""
+    from ai_commerce.opportunity.core.models import RESEARCH_REQUIRED_EFFECTS, validate_opportunity_decision
+    from ai_commerce.opportunity.signals import SignalLedger
+    from ai_commerce.opportunity.signals.importer import prepare_pinned_source
+    from ai_commerce.opportunity.trends.tracking import M00_RULE, build_series, evaluate_trend
+    from .contracts import require
+
+    # An accepted non-selection can predate downstream materialization. Do not
+    # invent a terminal completion or infer execution from the M00 outcome alone.
+    terminal = []
+    for path in job.glob("a10event-*.json"):
+        event, event_raw = owner._read_json(path)
+        require(event.get("schema_version") == "A10AutomationResult.v1"
+                and event.get("job_id") == candidate.job_id
+                and event.get("source_sha") == candidate.source_sha
+                and event.get("research_request_sha256") == candidate.request_sha256
+                and event.get("research_receipt_id") == receipt["receipt_id"]
+                and event.get("research_receipt_sha256") == digest(receipt)
+                and manifest is not None and event.get("manifest_sha256") == digest(manifest)
+                and event.get("event_id") == "a10event-" + bytes_digest(artifact_bytes(
+                    {k: v for k, v in event.items() if k != "event_id"}))
+                and path.name == event["event_id"] + ".json", "TERMINAL_A10_EVENT_BINDING")
+        if event.get("reason") == "NO_SUITABLE_OPPORTUNITY":
+            terminal.append((path, event, event_raw))
+    decision_path = local_path(job / "decision.json")
+    require(not local_path(job / "brief.json").exists(), "TERMINAL_A10_UNEXPECTED_BRIEF")
+    with owner._read_database() as db:
+        require(db.execute("SELECT 1 FROM outbox WHERE slot=?",
+                           (owner._base_slot(owner._grant()),)).fetchone() is None,
+                "TERMINAL_A10_UNEXPECTED_OUTBOX")
+    if not terminal and not decision_path.exists():
+        return
+    require(len(terminal) == 1 and decision_path.exists(), "TERMINAL_A10_CUSTODY_MISSING_OR_AMBIGUOUS")
+    path, event, event_raw = terminal[0]
+    require(set(event) == {"schema_version", "job_id", "manifest_sha256", "source_sha", "status", "reason",
+                           "next_step", "next_state", "source_hashes", "import_ids", "insight_ids", "series",
+                           "hypotheses", "proposals", "ai_task", "assessment", "handoff", "brief", "selection_template",
+                           "decision", "decision_sha256", "brief_sha256", "metrics", "publication_status",
+                           "dispatch_status", "brief_ref", "brief_bytes_sha256", "research_request_sha256",
+                           "research_receipt_id", "research_receipt_sha256", "required_effects", "event_id"},
+            "TERMINAL_A10_EVENT_SCHEMA")
+    require((event["status"], event["reason"], event["next_step"], event["next_state"]) ==
+            ("COMPLETE", "NO_SUITABLE_OPPORTUNITY", "NO_SUITABLE_OPPORTUNITY", "NO_SUITABLE_OPPORTUNITY")
+            and all(event[k] is None for k in ("brief", "brief_ref", "brief_sha256", "brief_bytes_sha256",
+                                              "ai_task", "assessment", "handoff", "selection_template"))
+            and event["dispatch_status"] == event["publication_status"] == "NOT_ATTEMPTED"
+            and event["metrics"] == {"human_actions": "UNKNOWN", "time_seconds": "UNKNOWN", "tokens": "UNKNOWN"}
+            and event["required_effects"] == sorted(RESEARCH_REQUIRED_EFFECTS) and event["insight_ids"] == [], "TERMINAL_A10_EVENT_SCOPE")
+    saved_binding, _ = owner._read_json(job / "job.json")
+    require(saved_binding == {"schema_version": "A10AutomationBinding.v1", "job_id": candidate.job_id,
+                              "manifest_sha256": digest(manifest), "manifest": manifest,
+                              "request_sha256": candidate.request_sha256, "request": candidate.request,
+                              "mode": "brain-research"}, "TERMINAL_A10_JOB_BINDING")
+    decision, _ = owner._read_json(decision_path)
+    require(decision.get("outcome") == receipt["outcome"] == "NO_SUITABLE_OPPORTUNITY"
+            and event["decision"] == decision and event["decision_sha256"] == digest(decision),
+            "TERMINAL_A10_DECISION_MISMATCH")
+    mappings = decision["provenance"]["research_receipt"]["candidate_mappings"]
+    ledger = SignalLedger(job / "signals.sqlite") if manifest["sources"] else None
+    hashes, ids, series, hypotheses = [], [], [], []
+    for src in manifest["sources"]:
+        item = prepare_pinned_source(read_local(job / src["file"]), expected_sha256=src["sha256"],
+                                     source_snapshot=src["snapshot"], file_format="json")
+        iid = item.record["import_id"]
+        inspected = ledger.inspect(iid)
+        require(inspected["verified"] is True and inspected["raw_sha256"] == src["sha256"]
+                and inspected["signal_count"] == item.record["signal_count"], "TERMINAL_A10_IMPORT_MISMATCH")
+        hashes.append(src["sha256"])
+        ids.append(iid)
+        rebuilt = build_series(ledger, import_ids=[iid], topic=src["topic"],
+                               comparison_contexts={iid: src["comparison_context"]})
+        series.append(rebuilt)
+        hypotheses.append(evaluate_trend(rebuilt, as_of=receipt["accepted_at"], rule=M00_RULE))
+    for field, value in (("source_hashes", hashes), ("import_ids", ids), ("series", series),
+                         ("hypotheses", hypotheses)):
+        require(artifact_bytes(event[field]) == artifact_bytes(value), "TERMINAL_A10_LOGICAL_MISMATCH")
+    # The incumbent decision validator replays the proposal graph and checks the
+    # exact candidate mapping against these persisted imports and accepted M00.
+    require(validate_opportunity_decision(
+        decision, proposals=event["proposals"], job_id=candidate.job_id, source_sha=candidate.source_sha,
+        manifest_sha256=digest(manifest), research_context={
+            "request": candidate.request, "request_sha256": candidate.request_sha256,
+            "research_receipt": receipt, "response_bytes": raw, "manifest": manifest,
+            "candidate_mappings": mappings, "signal_ledger": ledger,
+        }) == decision, "TERMINAL_A10_DECISION_MISMATCH")
+    event_ref = _ref(a10, path, "A10", raw_sha256=bytes_digest(event_raw),
+                     canonical_record_sha256=digest(event))
+    for stage in ("M01", "M02", "M04"):
+        fields = _LOGICAL_FIELDS[stage]
+        if any(event[field] for field in fields):
+            stages[stage] = {"status": "RECORDED_IN_VERIFIED_TERMINAL_A10_EVENT", "event": event_ref,
+                             "logical_fields": {field: digest(event[field]) for field in fields}}
+
+
 def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
                     authorization_ref: str, request_sha256: str, job_id: str,
                     direct_research: bool = False) -> dict:
@@ -191,6 +287,7 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
             result["direct_binding_sha256"] = direct_research_binding(request_sha256)
             result["a03"]["reasoning_boundary"] = "DIRECT_RESULT_NOT_OBSERVED"
         original = owner.inspect_a10_research(request_sha256)
+        manifest = None
         if original is not None:
             receipt, raw = original
             receipt_path = job / "research_receipt.json"
@@ -277,6 +374,8 @@ def inspect_journey(*, state_dir: str | Path, a10_state_dir: str | Path,
         if proof is None:
             if task is not None or a03_status != intake_status:
                 return _unverified(request_sha256)
+            if direct_research and original is not None and intake_status == "NO_SUITABLE_OPPORTUNITY":
+                _project_direct_no_suitable(owner, candidate, job, a10, receipt, raw, manifest, stages)
         else:
             if a03_status == "A03_BRAIN_REQUEST_READY":
                 if task is None or task.intake_receipt_sha256 != proof.sha256:
