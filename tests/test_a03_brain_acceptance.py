@@ -782,6 +782,24 @@ def test_direct_a03_registered_task_prepares_exact_pinned_method_and_readiness(d
     assert receipt["package_sha256"] == result.package_sha256
     assert receipt["native_transport"] == "NOT_VERIFIED"
     assert receipt["a04_invoked"] is False and receipt["media_execution"] == "NOT_ATTEMPTED"
+def test_legacy_direct_cable_assumption_readback_keeps_old_brief():
+    from ai_commerce.production_orchestration.orchestrator import (
+        _DIRECT_RESEARCH_REGISTERED, _direct_owner_assumption_body,
+    )
+    registration = {"schema_version": _DIRECT_RESEARCH_REGISTERED,
+                    "request": {"locale": "vi-VN", "market": "VN", "topic": None},
+                    "request_sha256": "1" * 64, "journey_id": "historic", "cycle_id": "direct",
+                    "job_id": "historic-cable", "source_sha": "3" * 40, "authorization_ref": "historic"}
+    expected = _direct_owner_assumption_body(registration, product="generic-cable-clip")
+    registration["request"]["topic"] = "owner-assumption:generic-cable-clip"
+    assert _direct_owner_assumption_body(registration, product="generic-cable-clip") == expected
+    registration["request"]["topic"] = "owner-assumption:another-product"
+    with pytest.raises(OrchestrationError):
+        _direct_owner_assumption_body(registration, product="generic-cable-clip")
+    assert _direct_owner_assumption_body(registration, product="generic-cable-clip",
+                                        legacy_readback=True) == expected
+
+
 @pytest.mark.parametrize("product,topic", [
     ("generic-cable-clip", None),
     ("Logitech M185 (photographed legacy emblem variant)", "owner-assumption:Logitech M185 (photographed legacy emblem variant)"),

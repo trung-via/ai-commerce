@@ -127,7 +127,7 @@ def _owner_assumption_body(*, registration, approval_sha256, native_run_sha256, 
 
 
 
-def _direct_owner_assumption_body(registration, *, product):
+def _direct_owner_assumption_body(registration, *, product, legacy_readback=False):
     """A new local-only provisional intake, not a research result or native Run."""
     require(registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED
             and registration["job_id"] != _ASSUMPTION_REAL_JOB
@@ -139,10 +139,10 @@ def _direct_owner_assumption_body(registration, *, product):
     # byte-for-byte; an explicit named topic cannot fall through to that path.
     topic = registration["request"]["topic"]
     named = isinstance(topic, str) and topic.startswith("owner-assumption:")
-    require((named and bool(product) and product == product.strip() and
-             product.isprintable() and topic == "owner-assumption:" + product)
-            or (not named and product == "generic-cable-clip"),
-            "A10_DIRECT_ASSUMPTION_SCOPE")
+    matches = named and topic == "owner-assumption:" + product
+    legacy = product == "generic-cable-clip"
+    require((matches and bool(product) and product == product.strip() and product.isprintable())
+            or (legacy and (not named or legacy_readback)), "A10_DIRECT_ASSUMPTION_SCOPE")
     identity = {key: registration[key] for key in
                 ("request_sha256", "journey_id", "cycle_id", "job_id", "source_sha", "authorization_ref")}
     brief = {
@@ -155,7 +155,7 @@ def _direct_owner_assumption_body(registration, *, product):
         "product_ref": None, "source_refs": [],
         "selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED",
     }
-    if named:
+    if not legacy:
         brief.update(
             objective=f"Prepare an internal Vietnamese creative preview of {product}.",
             prompt=(f"Human-authorized provisional creative subject: {product}. "
@@ -607,7 +607,9 @@ class ProductionPipelineOrchestrator:
         body = json.loads(raw)
         require(type(body) is dict and raw == canonical_bytes(body).decode("utf-8"),
                 "A10_OWNER_ASSUMPTION_TAMPERED")
-        recomputed = (_direct_owner_assumption_body(registration, product=body.get("product"))
+        # Historical cable-clip records predate the named-topic convention;
+        # preserve their exact old readback without admitting a new mismatch.
+        recomputed = (_direct_owner_assumption_body(registration, product=body.get("product"), legacy_readback=True)
                       if registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED else _owner_assumption_body(
             registration=registration, approval_sha256=body.get("approval_sha256"),
             native_run_sha256=body.get("native_run_sha256"),
