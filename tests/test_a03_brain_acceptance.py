@@ -782,7 +782,29 @@ def test_direct_a03_registered_task_prepares_exact_pinned_method_and_readiness(d
     assert receipt["package_sha256"] == result.package_sha256
     assert receipt["native_transport"] == "NOT_VERIFIED"
     assert receipt["a04_invoked"] is False and receipt["media_execution"] == "NOT_ATTEMPTED"
-def test_direct_owner_assumption_fresh_no_m00_native_or_factual_claim(tmp_path, monkeypatch):
+def test_legacy_direct_cable_assumption_readback_keeps_old_brief():
+    from ai_commerce.production_orchestration.orchestrator import (
+        _DIRECT_RESEARCH_REGISTERED, _direct_owner_assumption_body,
+    )
+    registration = {"schema_version": _DIRECT_RESEARCH_REGISTERED,
+                    "request": {"locale": "vi-VN", "market": "VN", "topic": None},
+                    "request_sha256": "1" * 64, "journey_id": "historic", "cycle_id": "direct",
+                    "job_id": "historic-cable", "source_sha": "3" * 40, "authorization_ref": "historic"}
+    expected = _direct_owner_assumption_body(registration, product="generic-cable-clip")
+    registration["request"]["topic"] = "owner-assumption:generic-cable-clip"
+    assert _direct_owner_assumption_body(registration, product="generic-cable-clip") == expected
+    registration["request"]["topic"] = "owner-assumption:another-product"
+    with pytest.raises(OrchestrationError):
+        _direct_owner_assumption_body(registration, product="generic-cable-clip")
+    assert _direct_owner_assumption_body(registration, product="generic-cable-clip",
+                                        legacy_readback=True) == expected
+
+
+@pytest.mark.parametrize("product,topic", [
+    ("generic-cable-clip", None),
+    ("Logitech M185 (photographed legacy emblem variant)", "owner-assumption:Logitech M185 (photographed legacy emblem variant)"),
+])
+def test_direct_owner_assumption_fresh_no_m00_native_or_factual_claim(tmp_path, monkeypatch, product, topic):
     from ai_commerce.production_orchestration.contracts import LocalAuthorization
     from ai_commerce.opportunity.bridge.cli import run_automation
     from ai_commerce.production_orchestration.journey_index import inspect_journey
@@ -794,24 +816,27 @@ def test_direct_owner_assumption_fresh_no_m00_native_or_factual_claim(tmp_path, 
     owner = ProductionPipelineOrchestrator(state_dir=root, source_sha=source, local_authorization=grant)
     request = dict(schema_version="A10ResearchRequest.v1", job_id=grant.job_id, source_sha=source,
                    objective="Provisional creative intake only", market="VN", locale="vi-VN",
-                   as_of="2026-12-14T00:00:00Z", lookback_days=30, topic=None, allowed_effects=list(effects))
+                   as_of="2026-12-14T00:00:00Z", lookback_days=30, topic=topic, allowed_effects=list(effects))
     pending = run_automation(request, base_dir=state, source_sha=source, state_dir=state,
                              mode="brain-research", permissions=effects, production=owner, direct_research=True)
     key = pending["research_request_sha256"]
     with pytest.raises(OrchestrationError):
         owner.select_direct_owner_assumption(key, product="unapproved")
+    if topic is not None:
+        with pytest.raises(OrchestrationError):
+            owner.select_direct_owner_assumption(key, product="generic-cable-clip")
     wrong = ProductionPipelineOrchestrator(state_dir=root, source_sha=source,
                                           local_authorization=replace(grant, authorization_ref="wrong"))
     with pytest.raises(OrchestrationError):
-        wrong.select_direct_owner_assumption(key, product="generic-cable-clip")
+        wrong.select_direct_owner_assumption(key, product=product)
     orphan = state / grant.job_id / "research_response.json"
     orphan.write_bytes(b"original uncertain response")
     with pytest.raises(OrchestrationError, match="A10_DIRECT_ASSUMPTION_M00_OCCUPIED"):
-        owner.select_direct_owner_assumption(key, product="generic-cable-clip")
+        owner.select_direct_owner_assumption(key, product=product)
     orphan.unlink()
-    result = owner.select_direct_owner_assumption(key, product="generic-cable-clip")
+    result = owner.select_direct_owner_assumption(key, product=product)
     assert result.status == "SUCCESS"
-    assert owner.select_direct_owner_assumption(key, product="generic-cable-clip").status == "SUCCESS"
+    assert owner.select_direct_owner_assumption(key, product=product).status == "SUCCESS"
     assert owner.inspect_a10_research(key) is None
     assert owner.resume_local() == ()
     with pytest.raises(OrchestrationError):
@@ -835,6 +860,11 @@ def test_direct_owner_assumption_fresh_no_m00_native_or_factual_claim(tmp_path, 
     assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED"
     assert readiness["selection_provenance"] == "OWNER_ASSUMPTION" and readiness["a04_invoked"] is False
     assert "a10_receipt_sha256" not in readiness
+    if topic is not None:
+        assert product in task["request"]["brief"]["objective"]
+        assert "cable clip" not in task["request"]["brief"]["prompt"]
+        assert task["request"]["evidence_refs"] == []
+
     projection = inspect_journey(**scope, request_sha256=key, job_id=grant.job_id, direct_research=True)
     assert projection["selection_provenance"] == "OWNER_ASSUMPTION"
     assert projection["stages"]["M00"]["market_research_pass"] == "NOT_ESTABLISHED"

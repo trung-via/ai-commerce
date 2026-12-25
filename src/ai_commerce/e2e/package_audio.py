@@ -13,7 +13,10 @@ SRT = "e01/subtitles.srt"
 AUDIO_OBS = "e01/audio_observation.json"
 SRT_OBS = "e01/srt_observation.json"
 ACTIVITY = "e01/srt_pcm_activity.json"
-ORIGINS = {"HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE"}
+# A real local TTS/caption artifact is neither a Human-supplied recording
+# nor a synthetic test fixture. This import class proves byte custody and
+# PCM activity only; it does not establish speech correctness or rights.
+ORIGINS = {"HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE", "LOCAL_IMPORTED_PREVIEW"}
 
 
 def require(ok, code):
