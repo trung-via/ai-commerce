@@ -165,11 +165,12 @@ def build_parser() -> argparse.ArgumentParser:
     package_run.add_argument("--fps", type=int, default=24)
     package_run.add_argument("--silence", action=argparse.BooleanOptionalAction, default=True,
                              help="Silent AAC track (default); no speech generation")
-    from ai_commerce.e2e.package_audio import ORIGINS as local_audio_origins
+    # Keep parser choices in sync with the owner without importing media/Q4 implementation here.
+    local_audio_origins = ("HUMAN_SUPPLIED", "LOCAL_IMPORTED_PREVIEW", "SYNTHETIC_FIXTURE")
     package_run.add_argument("--audio-wav", type=Path, help="Local PCM16 WAV only")
-    package_run.add_argument("--audio-origin", choices=sorted(local_audio_origins))
+    package_run.add_argument("--audio-origin", choices=local_audio_origins)
     package_run.add_argument("--subtitles-srt", type=Path, help="Local SRT only")
-    package_run.add_argument("--subtitle-origin", choices=sorted(local_audio_origins))
+    package_run.add_argument("--subtitle-origin", choices=local_audio_origins)
     package_run.add_argument("--subtitle-mode", choices=("sidecar", "burn"), default="sidecar")
     package_verify = e01_commands.add_parser("verify-package", help="Verify original package, custody and playable video.mp4")
     package_verify.add_argument("--run", type=Path, required=True)

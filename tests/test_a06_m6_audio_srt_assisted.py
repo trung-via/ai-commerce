@@ -38,6 +38,22 @@ def video_hashes(path):
     return [line.rsplit(b",", 1)[-1].strip() for line in raw.splitlines() if not line.startswith(b"#")]
 
 
+def test_public_cli_origin_choices_match_audio_owner():
+    from ai_commerce.cli import build_parser
+    from ai_commerce.e2e.package_audio import ORIGINS
+    parser = build_parser()
+    argv = ["creative-e2e", "run-package", "--package", "p.json",
+            "--scene-assets", "assets.json", "--output", "out"]
+    for origin in ORIGINS:
+        selected = parser.parse_args(argv + ["--audio-origin", origin, "--subtitle-origin", origin])
+        assert selected.audio_origin == selected.subtitle_origin == origin
+    for option in ("--audio-origin", "--subtitle-origin"):
+        for rejected in ("PROVIDER_GENERATED", "SYNTHETIC_CLOCK_ONLY", "LOCAL_FILE_UNCLASSIFIED"):
+            with pytest.raises(SystemExit) as exc:
+                parser.parse_args(argv + [option, rejected])
+            assert exc.value.code == 2
+
+
 @pytest.mark.parametrize("origin", ["SYNTHETIC_FIXTURE", "LOCAL_IMPORTED_PREVIEW"])
 def test_pcm_and_srt_mux_reopen_no_claim(tmp_path, monkeypatch, origin):
     import socket
