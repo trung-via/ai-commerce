@@ -376,6 +376,18 @@ def test_direct_nonselect_normalized_artifacts_verified_without_a03(tmp_path, mo
     assert "intake_receipt" not in index["a03"]
     assert index["a03"]["R2"] == index["a03"]["R3"] == "NOT_OBSERVED"
     assert index["stages"]["M05"]["status"] == "NOT_OBSERVED"
+    if outcome == "NO_SUITABLE_OPPORTUNITY":
+        fields = {"M01": ("source_hashes", "import_ids"), "M02": ("series", "hypotheses"),
+                  "M04": ("proposals", "decision")}
+        for stage, keys in fields.items():
+            observed = index["stages"][stage]
+            assert observed["status"] == "RECORDED_IN_VERIFIED_TERMINAL_A10_EVENT"
+            assert observed["logical_fields"] == {k: digest(result[k]) for k in keys}
+            assert observed["event"]["raw_sha256"] == before["a10/" + observed["event"]["path"]]
+            assert observed["event"]["canonical_record_sha256"] == digest(result)
+        assert index["stages"]["M03"] == {"status": "NOT_OBSERVED"}
+    else:
+        assert all(index["stages"][m] == {"status": "NOT_OBSERVED"} for m in ("M01", "M02", "M03", "M04"))
     assert _snapshot(tmp_path) == before
     assert inspect_journey(**{**args, "direct_research": False})["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
 
@@ -392,3 +404,82 @@ def test_direct_nonselect_normalized_artifacts_verified_without_a03(tmp_path, mo
     manifest = scope["a10_state_dir"] / m00["normalized_capture_manifest"]["path"]
     manifest.unlink()
     assert inspect_journey(**args)["status"] == "UNVERIFIED_OR_NOT_OBSERVED"
+
+
+@pytest.mark.parametrize("tamper", ["event_missing", "decision_missing", "event_hash", "foreign_event",
+                                    "resealed_series", "resealed_hypothesis", "resealed_import",
+                                    "resealed_proposal", "resealed_decision", "ledger_missing", "ledger_tamper",
+                                    "job_binding", "resealed_metrics", "resealed_extra", "ambiguous", "brief"])
+def test_direct_no_suitable_terminal_projection_rejects_missing_or_resealed_evidence(tmp_path, monkeypatch, tamper):
+    from ai_commerce.core.provenance import canonical_bytes
+    from ai_commerce.opportunity.signals import SignalLedger
+    from test_production_orchestration import _m00_direct_fixture, _m00_direct_write
+    owner, req, _, key, scope = _m00_direct_fixture(tmp_path, monkeypatch)
+    args = dict(**scope, request_sha256=key, job_id=req["job_id"], direct_research=True)
+    path, sha, _ = _m00_direct_write(tmp_path, key,
+        payload=_m00_synthetic_research_payload(outcome="NO_SUITABLE_OPPORTUNITY"))
+    owner.accept_a10_direct_research_result(key, response_path=path, response_sha256=sha)
+    result, dispatch = owner.continue_a10_research(key)
+    assert dispatch is None and result["reason"] == "NO_SUITABLE_OPPORTUNITY"
+    job = scope["a10_state_dir"] / req["job_id"]
+    event_path = job / (result["event_id"] + ".json")
+    decision_path = job / "decision.json"
+    assert inspect_journey(**args)["stages"]["M04"]["status"] == "RECORDED_IN_VERIFIED_TERMINAL_A10_EVENT"
+    def reseal(event, *, remove=True):
+        event.pop("event_id")
+        event["event_id"] = "a10event-" + digest(event)
+        if remove:
+            event_path.unlink()
+        (job / (event["event_id"] + ".json")).write_bytes(canonical_bytes(event) + b"\n")
+    if tamper == "event_missing":
+        event_path.unlink()
+    elif tamper == "decision_missing":
+        decision_path.unlink()
+    elif tamper == "event_hash":
+        event = json.loads(event_path.read_bytes())
+        event["source_sha"] = "a" * 40
+        event_path.write_bytes(canonical_bytes(event) + b"\n")
+    elif tamper == "ledger_missing":
+        (job / "signals.sqlite").unlink()
+    elif tamper == "ledger_tamper":
+        import sqlite3
+        # Deliberately bypass append-only triggers only inside this fixture.
+        with sqlite3.connect(job / "signals.sqlite") as db:
+            db.execute("DROP TRIGGER signals_no_delete")
+            db.execute("DELETE FROM signals")
+    elif tamper == "job_binding":
+        binding = job / "job.json"
+        obj = json.loads(binding.read_bytes())
+        obj["request_sha256"] = "f"*64
+        binding.write_bytes(canonical_bytes(obj) + b"\n")
+    elif tamper == "brief":
+        (job / "brief.json").write_bytes(b"{}\n")
+    else:
+        event = json.loads(event_path.read_bytes())
+        if tamper == "foreign_event":
+            event["research_request_sha256"] = "e"*64
+        elif tamper == "resealed_series":
+            event["series"][0]["series_id"] = "foreign-series"
+        elif tamper == "resealed_hypothesis":
+            event["hypotheses"][0]["injected"] = True
+        elif tamper == "resealed_import":
+            event["import_ids"][0] = "a10-" + "0"*64
+        elif tamper == "resealed_proposal":
+            event["proposals"][0]["injected"] = True
+        elif tamper == "resealed_decision":
+            event["decision"]["decision_id"] = "a10decision-" + "f"*64
+            event["decision_sha256"] = digest(event["decision"])
+            decision_path.write_bytes(canonical_bytes(event["decision"]) + b"\n")
+        elif tamper in ("ambiguous", "resealed_metrics"):
+            event["metrics"]["tokens"] = 1
+        elif tamper == "resealed_extra":
+            event["fabricated_receipt"] = "unsupported"
+        reseal(event, remove=tamper != "ambiguous")
+    before = _snapshot(tmp_path)
+    _forbid_effects(monkeypatch)
+    def no_import(*a, **k): pytest.fail("read-only projection invoked import")
+    monkeypatch.setattr(SignalLedger, "import_bytes", no_import)
+    value = inspect_journey(**args)
+    assert value == {"schema_version": "A10A03JourneyIndex.v1", "status": "UNVERIFIED_OR_NOT_OBSERVED",
+                     "registration_sha256": key}
+    assert _snapshot(tmp_path) == before
