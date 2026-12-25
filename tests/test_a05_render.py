@@ -625,3 +625,95 @@ def test_observed_environment_never_invents_success(registry, source):
         assert result.state == "SUCCEEDED", result.to_dict()
         assert result.output["verification"]["frame_count"] == 12
         assert "SIMULATED" not in result.to_dict()["tools"]["ffmpeg_version"]
+# Motion v2 is opt-in, source-owned, and never asserts provider generation.
+def test_motion_v2_real_mixed_and_cli(registry, tmp_path):
+    from ai_commerce.bridge import composition_to_render_plan
+    from ai_commerce.composition import Canvas as CCanvas, MediaReference, SceneItem, Track, create_composition
+    from ai_commerce.composition import CompositionStore
+    # Three distinct flat-color frames; no soundtrack, provider, or protected input.
+    clip = tmp_path / "motion.mp4"
+    pixels = b"".join(bytes(rgb)*16*16 for rgb in ((230,0,0),(0,230,0),(0,0,230)))
+    subprocess.run(["ffmpeg","-nostdin","-v","error","-f","rawvideo","-pix_fmt","rgb24",
+                    "-s","16x16","-r","24","-i","pipe:0","-c:v","libx264","-pix_fmt","yuv420p",
+                    "-threads","1","-an",str(clip)], input=pixels, check=True)
+    runner = LocalMediaRunner(registry)
+    video = runner.import_file(MediaRequest(source_path=clip,mime_type="video/mp4"),job_id="motion-input")
+    assert video.state == "SUCCEEDED"
+    _, still, _ = import_source(registry,tmp_path,rgb=(230,230,0))
+    vm, im = MediaReference.from_manifest(video), MediaReference.from_manifest(still)
+    comp = create_composition("test exact real video composition, synthetic fixture",
+        canvas=CCanvas(16,16,24), media=(vm,im),
+        tracks=(Track("visual",(SceneItem("clip","video",0,3,vm.artifact_id),
+                                  SceneItem("end","image",3,2,im.artifact_id))),))
+    with pytest.raises(ValueError, match="explicit opt-in"):
+        composition_to_render_plan(comp)
+    store = CompositionStore(registry.root)
+    saved = store.save(comp)
+    plan = composition_to_render_plan(saved,allow_motion=True)
+    assert plan.contract_version == 2 and RenderPlan.from_dict(plan.to_dict()) == plan
+    with pytest.raises(ValueError,match="explicit RenderPlan v2"):
+        RenderPlan.from_dict({**plan.to_dict(),"contract_version":1})
+    result = FFmpegRenderer(registry).render(plan,job_id="motion-mixed")
+    assert result.state == "SUCCEEDED", result.error
+    assert result.output["verification"]["frame_count"] == 5
+    assert result.output["verification"]["audio"] is None
+    assert result.to_dict()["generation_performed"] is False
+    assert FFmpegRenderer(registry).load("motion-mixed").output == result.output
+    raw = subprocess.check_output(["ffmpeg","-nostdin","-v","error","-i",
+        str(registry.safe_path(result.output["ref"])),"-map","0:v:0","-threads","1",
+        "-pix_fmt","rgb24","-f","rawvideo","-"])
+    assert len(raw) == 5*16*16*3
+    colors = [tuple(raw[i*16*16*3:i*16*16*3+3]) for i in range(5)]
+    assert colors[0][0]>180 and colors[0][1]<40 and colors[0][2]<40
+    assert colors[1][1]>180 and colors[1][0]<40 and colors[1][2]<40
+    assert colors[2][2]>180 and colors[2][0]<40 and colors[2][1]<40
+    assert all(c[0]>180 and c[1]>180 and c[2]<40 for c in colors[3:])
+    # Real consumer CLI reads same existing composition and renders mixed sources.
+    cmd = [sys.executable,"-m","ai_commerce","render-run","--out-dir",str(registry.root),
+           "--composition-id",saved.composition_id,"--motion","--job-id","motion-cli"]
+    run = subprocess.run(cmd,check=True,capture_output=True,text=True)
+    receipt = json.loads(run.stdout)
+    assert receipt["state"] == "SUCCEEDED" and receipt["output"]["sha256"] == result.output["sha256"]
+    direct = [sys.executable,"-m","ai_commerce","render-run","--out-dir",str(registry.root),
+              "--source",str(clip),"--mime-type","video/mp4","--width","16","--height","16",
+              "--fps","24","--duration-frames","3","--job-id","motion-cli-direct"]
+    rejected = subprocess.run(direct,capture_output=True,text=True)
+    assert rejected.returncode != 0 and "explicit --motion" in rejected.stderr
+    run = subprocess.run(direct+["--motion"],check=True,capture_output=True,text=True)
+    actual_direct = json.loads(run.stdout)
+    assert actual_direct["state"] == "SUCCEEDED"
+    assert actual_direct["output"]["verification"]["frame_count"] == 3
+    bad = replace(plan,items=(RenderItem(plan.items[0].source,0,4),))
+    failed = FFmpegRenderer(registry).render(bad,job_id="motion-length-invalid")
+    assert failed.state == "FAILED" and failed.error["code"] == "MOTION_SOURCE_TIMING_INVALID"
+    wrong_fps = replace(plan,canvas=Canvas(16,16,30))
+    failed = FFmpegRenderer(registry).render(wrong_fps,job_id="motion-rate-invalid")
+    assert failed.state == "FAILED" and failed.error["code"] == "MOTION_SOURCE_TIMING_INVALID"
+    # An opt-in does not permit a trimmed or multi-track composition.
+    trimmed = create_composition("trim",canvas=CCanvas(16,16,24),media=(vm,),
+        tracks=(Track("visual",(SceneItem("clip","video",0,2,vm.artifact_id,source_start_frame=1),)),))
+    with pytest.raises(ValueError,match="whole clips"):
+        composition_to_render_plan(trimmed,allow_motion=True)
+    # Tampering the immutable imported source invalidates readback.
+    registry.safe_path(video.result["artifact"]["path"]).write_bytes(b"changed")
+    with pytest.raises(RenderError):
+        FFmpegRenderer(registry).load("motion-mixed")
+
+def test_motion_v2_respects_non_square_pixel_display_geometry(registry, tmp_path):
+    clip = tmp_path / "anamorphic.mp4"
+    subprocess.run(["ffmpeg","-nostdin","-v","error","-f","lavfi","-i",
+                    "color=white:s=16x16:r=24","-vf","setsar=2/1","-frames:v","3",
+                    "-c:v","libx264","-pix_fmt","yuv420p","-threads","1","-an",str(clip)],
+                   check=True)
+    runner = LocalMediaRunner(registry)
+    saved = runner.import_file(MediaRequest(source_path=clip,mime_type="video/mp4"),job_id="anamorphic")
+    assert saved.state == "SUCCEEDED"
+    ref = SourceMediaRef.from_manifest(saved,manifest_ref=runner.manifest_ref(saved.job_id))
+    plan = RenderPlan(Canvas(32,16,24),(RenderItem(ref,0,3),),contract_version=2)
+    result = FFmpegRenderer(registry).render(plan,job_id="anamorphic-render")
+    assert result.state == "SUCCEEDED", result.error
+    raw = subprocess.check_output(["ffmpeg","-nostdin","-v","error","-i",
+        str(registry.safe_path(result.output["ref"])),"-map","0:v:0","-frames:v","1",
+        "-threads","1","-pix_fmt","rgb24","-f","rawvideo","-"])
+    # A 2:1 display fits the full 32x16 canvas, not a squeezed center square.
+    assert len(raw) == 32*16*3 and min(raw)>225
