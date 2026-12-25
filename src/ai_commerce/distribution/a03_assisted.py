@@ -46,9 +46,17 @@ def _provider_disclosure(manifest):
                      and proof.get("watermark_visible") is True
                      and proof.get("product_evidence") == "NOT_ESTABLISHED"
                      and proof.get("rights_status") == "UNKNOWN", "A03_PROVIDER_DISCLOSURE_INVALID")
-            providers.append({"scene_id": asset["scene_id"], "asset_origin": "PROVIDER_GENERATED",
-                              "receipt_sha256": proof["receipt_sha256"],
-                              "model": proof["model"], "watermark_visible": True})
+            entry = {"scene_id": asset["scene_id"], "asset_origin": "PROVIDER_GENERATED",
+                     "receipt_sha256": proof["receipt_sha256"],
+                     "model": proof["model"], "watermark_visible": True}
+            if asset.get("media_kind") == "video":
+                _require(proof.get("proof_kind") == "FLOW_VIDEO_UI_OBSERVED_V1"
+                         and proof.get("provider_attested") is False
+                         and proof.get("verification_scope") == "PINNED_OBSERVED_VIDEO_RECEIPT_AND_LOCAL_BYTES",
+                         "A03_PROVIDER_VIDEO_DISCLOSURE_INVALID")
+                entry.update({"media_kind": "video", "verification_scope": proof["verification_scope"],
+                              "provider_attested": False, "source_audio": "OMITTED"})
+            providers.append(entry)
         else:
             _require(proof is None, "A03_PROVIDER_ORIGIN_RELABELED")
     return ({"ai_generated_visuals": True, "provider": "google_flow",
@@ -70,8 +78,12 @@ def _text_files(platform, surface, account, selection, manifest):
         instruction += ("\n## Local motion preview\n"
                         "Contains imported whole MP4 clip(s). Original clip audio omitted; "
                         "any soundtrack is separately bound local PCM or silence. "
-                        "Clip origin is not provider-generation proof or verified product footage. "
-                        "Technical full decode does not establish semantic motion or creative quality.\n")
+                        + ("Provider-video origin is supported only by pinned observed UI receipt and local bytes, "
+                           "not provider attestation or verified product footage. "
+                           if any(a.get("media_kind") == "video" and a.get("asset_origin") == "PROVIDER_GENERATED"
+                                  for a in manifest["assets"])
+                           else "Clip origin is not provider-generation proof or verified product footage. ")
+                        + "Technical full decode does not establish semantic motion or creative quality.\n")
     disclosure = _provider_disclosure(manifest)
     if disclosure is not None:
         instruction += ("\n## AI-generated visual disclosure checklist\n"

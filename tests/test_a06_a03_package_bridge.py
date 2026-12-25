@@ -725,3 +725,161 @@ def test_motion_package_rejects_invalid_source(tmp_path, mode):
     assert not (out / "video.mp4").exists()
     if mode in ("no-opt-in", "provider-proof"):
         assert not out.exists()
+
+def video_provider_fixture(root, package, reference):
+    """Synthetic provider-observation records and actually decoded local MP4."""
+    import subprocess
+    clip = root / "reported-video.mp4"
+    pixels = b"".join(bytes((i*17, 100, 20)) * 18*32 for i in range(12))
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", "18x32", "-r", "2", "-i", "pipe:0", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-threads", "1", "-an", str(clip)],
+                   input=pixels, check=True)
+    ref_path = Path(reference["provider_proof"]["receipt_path"])
+    ref = json.loads(ref_path.read_bytes())
+    prompt = "Synthetic local test, camera move."
+    intent = {"schema": "FlowSingleVideoCapabilityIntent.v1-exploratory",
+              "state": "PRE_SUBMIT_VERIFIED", "purpose": "FICTIONAL_CAPABILITY_TEST_ONLY",
+              "product_evidence": "NOT_ESTABLISHED", "rights": "UNKNOWN",
+              "scene_id": "s2", "package_sha256": sha256_bytes(package.read_bytes()),
+              "owner_approval_message": "fixture-only",
+              "observed_model": "Omni 1.2 Flash", "mode": "Frames to Video, first frame only",
+              "aspect": "9:16", "resolution": "360p", "outputs": 1, "duration_seconds": 6,
+              "owner_scope": {"outputs": 1, "duration_seconds": 6, "max_existing_credits": 10,
+                              "purchase": False, "retry_if_unknown": False, "publication": False},
+              "displayed_credit_cost": 6, "music_requested": False,
+              "prompt": prompt, "prompt_sha256": sha256_bytes(prompt.encode()),
+              "source_provider_receipt_sha256": sha256_bytes(ref_path.read_bytes()),
+              "source_asset_id": ref["asset_id"], "reference_sha256": ref["sha256"]}
+    receipt = {"schema": "FlowSingleVideoCapabilityReceipt.v1-exploratory",
+               "status": "GENERATED_DOWNLOADED_VERIFIED", "intent_sha256": sha256_bytes(canonical_bytes(intent)),
+               "provider": "google_flow", "native_ui_observed": True,
+               "cryptographic_provider_attestation": False,
+               "local_provenance": "FLOW_UI_REPORTED_AND_ORIGINAL_DOWNLOAD_VERIFIED",
+               "source_asset_id": ref["asset_id"], "asset_id": "video-fixture",
+               "observed_model": intent["observed_model"], "observed_mode": intent["mode"],
+               "resolution_ui": intent["resolution"], "aspect": intent["aspect"],
+               "duration_ui_seconds": 6, "outputs": 1, "submit_calls": 1, "displayed_cost": 6,
+               "download": "360p original size", "product_evidence": "NOT_ESTABLISHED", "rights": "UNKNOWN",
+               "publication": "NOT_ATTEMPTED", "training": "NOT_ADMITTED",
+               "technical": {"original_sha256": sha256_bytes(clip.read_bytes()), "size_bytes": clip.stat().st_size,
+                             "decoded_frames": 12, "original_video": {"codec": "h264", "duration": 6, "fps": 2,
+                                                                       "frames": 12, "width": 18, "height": 32}},
+               "q4": {"technical_status": "SUPPORTED", "watermark_visible": True,
+                      "claim": "NOT_ESTABLISHED", "creative_status": "PARTIAL_FICTIONAL_MOTION_ONLY"}}
+    proof = {"reference_receipt_path": str(ref_path), "reference_receipt_sha256": sha256_bytes(ref_path.read_bytes())}
+    for kind, obj in (("intent", intent), ("receipt", receipt)):
+        path = root / f"video-{kind}.json"
+        path.write_bytes(canonical_bytes(obj))
+        proof[f"{kind}_path"] = str(path)
+        proof[f"{kind}_sha256"] = sha256_bytes(path.read_bytes())
+    return {"path": str(clip), "asset_origin": "PROVIDER_GENERATED", "provider_proof": proof}
+
+
+def test_provider_video_exact_scene_and_manual_disclosure(tmp_path):
+    from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
+    from ai_commerce.creative_quality.critic import package_preflight_advisory, Error
+    package, receipt, _ = make_owner(tmp_path)
+    still = provider_fixture(tmp_path, "source", "9:16")
+    assets = stills(tmp_path)
+    assets["s1"] = still
+    assets["s2"] = video_provider_fixture(tmp_path, package, still)
+    out = tmp_path / "provider-motion"
+    result = run_package(package, assets, out, owner_receipt=receipt, width=54, height=96,
+                         fps=2, silence=False, allow_motion=True)
+    assert verify_package(out) == result
+    assert result["schema_version"] == "E01PackageManifest.v2"
+    assert result["video_verification"]["frame_count"] == 48
+    assert result["video_verification"]["audio"] is None
+    assert result["realization_claim"] is result["generation_performed"] is False
+    proof = result["assets"][1]["provider_proof"]
+    assert proof["scene_id"] == "s2" and proof["frame_count"] == 12
+    assert proof["proof_kind"] == "FLOW_VIDEO_UI_OBSERVED_V1"
+    assert proof["provider_attested"] is False and proof["source_audio"] == "OMITTED"
+    export = tmp_path / "a08"
+    bundle = export_a03_package(out, export, channel="tiktok")
+    assert bundle == inspect_a03_package(export, source=out)
+    assert inspect_a03_package(export)["inspection"]["scope"] == "BYTE_INTEGRITY_ONLY"
+    assert bundle["publication_status"] == "NOT_ATTEMPTED"
+    assert bundle["disclosure"]["publication_authority"] == "NONE"
+    assert bundle["disclosure"]["scenes"][1]["media_kind"] == "video"
+    assert bundle["disclosure"]["scenes"][1]["provider_attested"] is False
+    assert "not provider attestation" in (export / "publish-instructions.md").read_text()
+    # A portable re-seal cannot claim an image-only schema or move the video proof
+    # into a different scene. Original source readback must independently bind it.
+    path = out / "custody/e01/package_manifest.json"
+    raw = path.read_bytes()
+    manifest = json.loads(raw)
+    stripped = [{k: v for k, v in a.items() if k not in ("mime_type", "media_kind")} for a in manifest["assets"]]
+    stripped[1] = {**stripped[1], "provider_proof": {k: v for k, v in proof.items() if k != "proof_kind"}}
+    swapped_assets = list(manifest["assets"]); swapped_timeline = list(manifest["scene_timeline"])
+    swapped_assets[1], swapped_assets[3] = swapped_assets[3], swapped_assets[1]
+    swapped_timeline[1], swapped_timeline[3] = swapped_timeline[3], swapped_timeline[1]
+    invented_assets = list(manifest["assets"]); invented_timeline = list(manifest["scene_timeline"])
+    invented_assets[1] = {**invented_assets[1], "scene_id": "invented", "provider_proof": {**proof, "scene_id": "invented"}}
+    invented_timeline[1] = {**invented_timeline[1], "scene_id": "invented"}
+    for bad in ({**manifest, "schema_version": "E01PackageManifest.v1",
+                 "assets": [{k: v for k, v in a.items() if k not in ("mime_type", "media_kind")}
+                            for a in manifest["assets"]]},
+                {**manifest, "schema_version": "E01PackageManifest.v1", "assets": stripped},
+                {**manifest, "assets": [*manifest["assets"], None]},
+                {**manifest, "assets": [*manifest["assets"], "extraneous"]},
+                {**manifest, "scene_timeline": [*manifest["scene_timeline"][:-1], None]},
+                {**manifest, "video_verification": None},
+                {**manifest, "assets": swapped_assets, "scene_timeline": swapped_timeline},
+                {**manifest, "assets": invented_assets, "scene_timeline": invented_timeline},
+                {**manifest, "assets": [manifest["assets"][0],
+                 {**manifest["assets"][1], "media_kind": "image", "mime_type": "image/png",
+                  "provider_proof": stripped[1]["provider_proof"]}, *manifest["assets"][2:]]},
+                {**manifest, "assets": [manifest["assets"][0],
+                 {**manifest["assets"][1], "provider_proof": {**proof, "scene_id": "s4"}},
+                 *manifest["assets"][2:]]}):
+        bad["record_sha256"] = sha256_bytes(canonical_bytes({k: v for k, v in bad.items() if k != "record_sha256"}))
+        with pytest.raises(Error, match="motion"):
+            package_preflight_advisory(json.loads(package.read_bytes()), bad)
+    manifest["assets"][1], manifest["assets"][3] = manifest["assets"][3], manifest["assets"][1]
+    manifest["record_sha256"] = sha256_bytes(canonical_bytes({k: v for k, v in manifest.items() if k != "record_sha256"}))
+    path.write_bytes(canonical_bytes(manifest))
+    with pytest.raises(E01Error, match="PACKAGE_LINK_MISMATCH"):
+        verify_package(out)
+    path.write_bytes(raw)
+    assert verify_package(out) == result
+
+
+@pytest.mark.parametrize("problem", ["scene", "package", "reference", "intent_cost", "receipt_cost",
+                                     "dimensions", "duration", "attestation", "relabel", "changed_bytes"])
+def test_provider_video_rejects_mismatched_proof_before_import(tmp_path, monkeypatch, problem):
+    from ai_commerce.operations import LocalMediaRunner
+    package, owner, _ = make_owner(tmp_path)
+    still = provider_fixture(tmp_path, "source", "9:16")
+    assets = stills(tmp_path)
+    row = video_provider_fixture(tmp_path, package, still)
+    assets["s2"] = row
+    proof = row["provider_proof"]
+    def change(kind, edit):
+        path = Path(proof[f"{kind}_path"])
+        data = json.loads(path.read_bytes())
+        edit(data)
+        path.write_bytes(canonical_bytes(data))
+        proof[f"{kind}_sha256"] = sha256_bytes(path.read_bytes())
+        if kind == "intent":
+            change("receipt", lambda d: d.update(intent_sha256=proof["intent_sha256"]))
+    actions = {
+        "scene": lambda: change("intent", lambda d: d.update(scene_id="s4")),
+        "package": lambda: change("intent", lambda d: d.update(package_sha256="a"*64)),
+        "reference": lambda: change("intent", lambda d: d.update(reference_sha256="a"*64)),
+        "intent_cost": lambda: change("intent", lambda d: d.update(displayed_credit_cost=11)),
+        "receipt_cost": lambda: change("receipt", lambda d: d.update(displayed_cost=10)),
+        "dimensions": lambda: change("receipt", lambda d: d["technical"]["original_video"].update(width=36, height=64)),
+        "duration": lambda: change("intent", lambda d: d.update(duration_seconds=3)),
+        "attestation": lambda: change("receipt", lambda d: d.update(cryptographic_provider_attestation=True)),
+        "relabel": lambda: row.update(asset_origin="HUMAN_SUPPLIED"),
+        "changed_bytes": lambda: Path(row["path"]).write_bytes(Path(row["path"]).read_bytes()+b"x"),
+    }
+    actions[problem]()
+    monkeypatch.setattr(LocalMediaRunner, "import_file", lambda *_a, **_kw: pytest.fail("invalid video imported"))
+    out = tmp_path / "rejected"
+    with pytest.raises(E01Error):
+        run_package(package, assets, out, owner_receipt=owner, width=54, height=96, fps=2,
+                    silence=False, allow_motion=True)
+    assert not out.exists()

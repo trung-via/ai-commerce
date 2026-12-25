@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import stat
 import tempfile
 from fractions import Fraction
@@ -16,7 +17,7 @@ from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
 from ai_commerce.creative.models import ConceptSelection, ProductionPackageSpec
 from ai_commerce.e2e.service import MIME, E01Error
 from ai_commerce.media import MediaRequest
-from ai_commerce.media.files import MAX_IMAGE_BYTES, copy_and_hash, hash_file, open_regular, validate_media_file
+from ai_commerce.media.files import MAX_IMAGE_BYTES, _tool, copy_and_hash, hash_file, open_regular, validate_media_file
 from ai_commerce.media.generation import load_a04_brain_handoff_receipt
 from ai_commerce.operations import ArtifactRegistry, LocalMediaRunner
 from ai_commerce.operations.manifest import strict_json
@@ -388,6 +389,16 @@ def _timeline(spec, fps):
 
 
 _PROOF_KINDS = ("intent", "receipt", "visual_review")
+_VIDEO_PROOF_KINDS = ("intent", "receipt", "reference_receipt")
+VIDEO_PROOF_KIND = "FLOW_VIDEO_UI_OBSERVED_V1"
+
+
+def _provider_kinds(mime):
+    if mime == "image/png":
+        return _PROOF_KINDS
+    if mime == "video/mp4":
+        return _VIDEO_PROOF_KINDS
+    raise E01Error("FLOW_PROVIDER_PROOF_REQUIRED")
 
 
 def _provider_inputs(parts, pins, path, digest, size, canvas):
@@ -461,15 +472,141 @@ def _provider_inputs(parts, pins, path, digest, size, canvas):
                                   "distortion": False, "crop": False}}
 
 
+
+def _provider_video_inputs(parts, pins, path, digest, size, canvas, scene, package_sha256):
+    """Bind the observed one-shot receipt to the original video and A03 scene.
+
+    The reference receipt and Q4 observation are caller-pinned local evidence,
+    not provider cryptographic attestation. A04 and C06 still decode the source
+    and enforce the whole exact frame timeline on render and reopen.
+    """
+    for kind in _VIDEO_PROOF_KINDS:
+        _require(sha256_bytes(parts[kind]) == _digest(pins[kind]), "FLOW_PROVIDER_PIN_MISMATCH")
+    intent, receipt, reference = (strict_json(parts[k]) for k in _VIDEO_PROOF_KINDS)
+    _require(all(type(v) is dict for v in (intent, receipt, reference)), "FLOW_VIDEO_PROOF_SCHEMA")
+    scope = intent.get("owner_scope")
+    seconds = intent.get("duration_seconds")
+    cost = intent.get("displayed_credit_cost")
+    _require(intent.get("schema") == "FlowSingleVideoCapabilityIntent.v1-exploratory"
+             and intent.get("state") == "PRE_SUBMIT_VERIFIED"
+             and intent.get("purpose") == "FICTIONAL_CAPABILITY_TEST_ONLY"
+             and intent.get("product_evidence") == "NOT_ESTABLISHED" and intent.get("rights") == "UNKNOWN"
+             and intent.get("scene_id") == scene["scene_id"]
+             and intent.get("package_sha256") == _digest(package_sha256)
+             and type(intent.get("owner_approval_message")) is str and bool(intent["owner_approval_message"])
+             and type(intent.get("observed_model")) is str and bool(intent["observed_model"])
+             and intent.get("mode") == "Frames to Video, first frame only"
+             and intent.get("aspect") in ("16:9", "9:16")
+             and type(intent.get("resolution")) is str and bool(intent["resolution"])
+             and type(intent.get("outputs")) is int and intent["outputs"] == 1
+             and type(seconds) is int and seconds > 0
+             and seconds == scene["duration_seconds"] and seconds * canvas.fps == scene["duration_frames"]
+             and type(scope) is dict and type(scope.get("outputs")) is int and scope["outputs"] == 1
+             and type(scope.get("duration_seconds")) is int and scope["duration_seconds"] == seconds
+             and type(cost) is int and type(scope.get("max_existing_credits")) is int
+             and 0 <= cost <= scope["max_existing_credits"]
+             and all(scope.get(k) is False for k in ("purchase", "retry_if_unknown", "publication"))
+             and intent.get("music_requested") is False
+             and type(intent.get("prompt")) is str and bool(intent["prompt"])
+             and sha256_bytes(intent["prompt"].encode("utf-8")) == intent.get("prompt_sha256"),
+             "FLOW_VIDEO_INTENT_INVALID")
+    _require(intent.get("source_provider_receipt_sha256") == pins["reference_receipt"]
+             and type(intent.get("source_asset_id")) is str and bool(intent["source_asset_id"])
+             and reference.get("schema") == "FlowSingleImageCapabilityReceipt.v1"
+             and reference.get("status") == "GENERATED_DOWNLOADED_VERIFIED"
+             and reference.get("native_flow_observed") is True
+             and reference.get("full_decode_verified") is True
+             and reference.get("product_evidence") == "NOT_ESTABLISHED"
+             and reference.get("asset_id") == intent["source_asset_id"]
+             and reference.get("sha256") == _digest(intent.get("reference_sha256")),
+             "FLOW_VIDEO_REFERENCE_MISMATCH")
+    t, q = receipt.get("technical"), receipt.get("q4")
+    _require(receipt.get("schema") == "FlowSingleVideoCapabilityReceipt.v1-exploratory"
+             and receipt.get("status") == "GENERATED_DOWNLOADED_VERIFIED"
+             and receipt.get("intent_sha256") == pins["intent"]
+             and receipt.get("provider") == "google_flow"
+             and receipt.get("native_ui_observed") is True
+             and receipt.get("cryptographic_provider_attestation") is False
+             and receipt.get("local_provenance") == "FLOW_UI_REPORTED_AND_ORIGINAL_DOWNLOAD_VERIFIED"
+             and receipt.get("source_asset_id") == intent["source_asset_id"]
+             and type(receipt.get("asset_id")) is str and bool(receipt["asset_id"])
+             and receipt["asset_id"] != intent["source_asset_id"]
+             and receipt.get("observed_model") == intent["observed_model"]
+             and receipt.get("observed_mode") == intent["mode"]
+             and receipt.get("resolution_ui") == intent["resolution"] and receipt.get("aspect") == intent["aspect"]
+             and all(type(receipt.get(k)) is int and receipt[k] == v for k, v in
+                     {"duration_ui_seconds": seconds, "outputs": 1, "submit_calls": 1, "displayed_cost": cost}.items())
+             and receipt.get("download") == f'{intent["resolution"]} original size'
+             and receipt.get("product_evidence") == "NOT_ESTABLISHED" and receipt.get("rights") == "UNKNOWN"
+             and receipt.get("publication") == "NOT_ATTEMPTED" and receipt.get("training") == "NOT_ADMITTED"
+             and type(t) is dict and t.get("original_sha256") == digest
+             and type(t.get("size_bytes")) is int and t["size_bytes"] == size
+             and type(t.get("decoded_frames")) is int and t["decoded_frames"] == scene["duration_frames"]
+             and type(q) is dict and q.get("technical_status") == "SUPPORTED"
+             and q.get("watermark_visible") is True and q.get("claim") == "NOT_ESTABLISHED"
+             and q.get("creative_status") == "PARTIAL_FICTIONAL_MOTION_ONLY",
+             "FLOW_VIDEO_RECEIPT_INVALID")
+    observed = t.get("original_video")
+    _require(type(observed) is dict and observed.get("codec") == "h264"
+             and all(type(observed.get(k)) is int and observed[k] == v for k, v in
+                     {"duration": seconds, "fps": canvas.fps, "frames": scene["duration_frames"]}.items())
+             and all(type(observed.get(k)) is int and observed[k] > 0 for k in ("width", "height")),
+             "FLOW_VIDEO_TIMING_INVALID")
+    dims = [observed["width"], observed["height"]]
+    _require(abs(Fraction(*dims) / Fraction(*map(int, intent["aspect"].split(":"))) - 1) <= Fraction(1, 100),
+             "FLOW_VIDEO_DIMENSIONS_INVALID")
+    # Reuse A04's bounded ffprobe runner; C06 independently checks exact decoded
+    # frame timestamps and drops source audio. Do not trust reported dimensions.
+    ffprobe = shutil.which("ffprobe")
+    _require(ffprobe is not None, "FLOW_VIDEO_PROBE_UNAVAILABLE")
+    _require(hash_file(path) == (digest, size), "FLOW_VIDEO_SOURCE_CHANGED")
+    probed = strict_json(_tool([ffprobe, "-v", "error", "-protocol_whitelist", "file",
+        "-enable_drefs", "0", "-select_streams", "v", "-show_entries",
+        "stream=codec_name,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,start_pts,time_base,duration_ts",
+        "-of", "json", "-i", str(path)], path.parent))
+    try:
+        streams = probed["streams"]
+        stream = streams[0]
+        _require(len(streams) == 1 and stream["codec_name"] == "h264"
+                 and [stream["width"], stream["height"]] == dims
+                 and stream.get("sample_aspect_ratio", "N/A") in ("N/A", "1:1")
+                 and Fraction(stream["avg_frame_rate"]) == Fraction(canvas.fps)
+                 and Fraction(stream["r_frame_rate"]) == Fraction(canvas.fps)
+                 and int(stream["start_pts"]) == 0
+                 and Fraction(stream["time_base"]) * int(stream["duration_ts"]) == seconds,
+                 "FLOW_VIDEO_ACTUAL_MEDIA_MISMATCH")
+    except (KeyError, IndexError, TypeError, ValueError, ArithmeticError) as exc:
+        raise E01Error("FLOW_VIDEO_ACTUAL_MEDIA_MISMATCH") from exc
+    _require(hash_file(path) == (digest, size), "FLOW_VIDEO_SOURCE_CHANGED")
+    return {"proof_kind": VIDEO_PROOF_KIND, "provider": "google_flow", "model": receipt["observed_model"],
+            "intent_sha256": pins["intent"], "receipt_sha256": pins["receipt"],
+            "reference_receipt_sha256": pins["reference_receipt"], "reference_asset_id": intent["source_asset_id"],
+            "reference_sha256": intent["reference_sha256"], "asset_id": receipt["asset_id"],
+            "scene_id": scene["scene_id"], "package_sha256": package_sha256,
+            "duration_seconds": seconds, "frame_count": scene["duration_frames"], "fps": canvas.fps,
+            "watermark_visible": True, "product_evidence": "NOT_ESTABLISHED", "rights_status": "UNKNOWN",
+            "provider_attested": False, "verification_scope": "PINNED_OBSERVED_VIDEO_RECEIPT_AND_LOCAL_BYTES",
+            "source_audio": "OMITTED",
+            "aspect_adaptation": {"method": "FIT_PAD", "source_dimensions": dims,
+                                  "canvas_dimensions": [canvas.width, canvas.height],
+                                  "distortion": False, "crop": False}}
+
+
+def _provider_inputs_for_mime(mime, parts, pins, path, digest, size, canvas, scene, package_sha256):
+    if mime == "video/mp4":
+        return _provider_video_inputs(parts, pins, path, digest, size, canvas, scene, package_sha256)
+    return _provider_inputs(parts, pins, path, digest, size, canvas)
+
+
 def _provider_ref(proof, kind):
     return f"e01/provider-proof/{proof['receipt_sha256']}/{kind}.json"
 
 
-def _provider_pin_values(proof):
-    return {kind: proof[f"{kind}_sha256"] for kind in _PROOF_KINDS}
+def _provider_pin_values(proof, kinds):
+    return {kind: proof[f"{kind}_sha256"] for kind in kinds}
 
 
-def _assets(mapping, timeline, canvas, *, allow_motion=False):
+def _assets(mapping, timeline, canvas, *, package_sha256, allow_motion=False):
     _require(type(allow_motion) is bool, "PACKAGE_MOTION_INVALID")
     _require(type(mapping) is dict and set(mapping) == {s["scene_id"] for s in timeline},
              "PACKAGE_SCENE_ASSET_SET")
@@ -491,12 +628,13 @@ def _assets(mapping, timeline, canvas, *, allow_motion=False):
         parts = None
         if row["asset_origin"] == "PROVIDER_GENERATED":
             supplied = row["provider_proof"]
-            _require(mime == "image/png" and type(supplied) is dict
-                     and set(supplied) == {f"{kind}_{suffix}" for kind in _PROOF_KINDS
+            kinds = _provider_kinds(mime)
+            _require(type(supplied) is dict
+                     and set(supplied) == {f"{kind}_{suffix}" for kind in kinds
                                            for suffix in ("path", "sha256")}, "FLOW_PROVIDER_PROOF_REQUIRED")
-            parts = {kind: _read(supplied[f"{kind}_path"]) for kind in _PROOF_KINDS}
-            pins = {kind: supplied[f"{kind}_sha256"] for kind in _PROOF_KINDS}
-            proof = _provider_inputs(parts, pins, path, digest, count, canvas)
+            parts = {kind: _read(supplied[f"{kind}_path"]) for kind in kinds}
+            pins = {kind: supplied[f"{kind}_sha256"] for kind in kinds}
+            proof = _provider_inputs_for_mime(mime, parts, pins, path, digest, count, canvas, scene, package_sha256)
         # Only an exact provider proof may reuse identical content; one import
         # manifest/reference is reused across roles. Other origins retain the
         # existing duplicate guard, including mixed provider/human labels.
@@ -653,7 +791,7 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
     _require(type(silence) is bool, "PACKAGE_AUDIO_INVALID")
     timeline = _timeline(spec, fps)
     mapping = strict_json(_read(scene_assets)) if isinstance(scene_assets, (str, Path)) else scene_assets
-    sources = _assets(mapping, timeline, canvas, allow_motion=allow_motion)
+    sources = _assets(mapping, timeline, canvas, package_sha256=sha256_bytes(raw), allow_motion=allow_motion)
     root = _local(output)
     _require(root != Path(root.anchor) and (not root.exists() or
              (root.is_dir() and not any(root.iterdir()))), "PACKAGE_OUTPUT_NOT_EMPTY")
@@ -794,14 +932,14 @@ def verify_package(output, *, direct_owner=None):
         origin = a["asset_origin"]
         proof = a.get("provider_proof")
         if origin == "PROVIDER_GENERATED":
-            _require(type(proof) is dict and all(f"{k}_sha256" in proof for k in _PROOF_KINDS),
+            kinds = _provider_kinds(artifact["mime_type"])
+            _require(type(proof) is dict and all(f"{k}_sha256" in proof for k in kinds),
                      "FLOW_PROVIDER_PROOF_REQUIRED")
             # Digest must be validated before constructing any custody path.
-            pins = {k: _digest(v) for k, v in _provider_pin_values(proof).items()}
-            parts = {k: _read(registry.safe_path(_provider_ref(proof, k))) for k in _PROOF_KINDS}
-            _require(artifact["mime_type"] == "image/png"
-                     and _provider_inputs(parts, pins, registry.safe_path(artifact["path"]),
-                                          artifact["sha256"], artifact["size_bytes"], canvas) == proof,
+            pins = {k: _digest(v) for k, v in _provider_pin_values(proof, kinds).items()}
+            parts = {k: _read(registry.safe_path(_provider_ref(proof, k))) for k in kinds}
+            _require(_provider_inputs_for_mime(artifact["mime_type"], parts, pins, registry.safe_path(artifact["path"]),
+                                          artifact["sha256"], artifact["size_bytes"], canvas, scene, sha256_bytes(raw)) == proof,
                      "FLOW_PROVIDER_PROOF_CHANGED")
         else:
             _require(proof is None, "FLOW_PROVIDER_ORIGIN_RELABELED")

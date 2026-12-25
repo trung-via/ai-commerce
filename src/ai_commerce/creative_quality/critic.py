@@ -328,19 +328,57 @@ def package_preflight_advisory(package, manifest, *, source_brief=None):
          and package.get("factual_status", "UNVERIFIED") == "UNVERIFIED"
          and package.get("rights_status", "UNKNOWN") == "UNKNOWN", "package advisory premature claim")
     assets = manifest.get("assets")
+
+    def video_proof(a):
+        proof = a.get("provider_proof")
+        return type(proof) is dict and proof.get("proof_kind") == "FLOW_VIDEO_UI_OBSERVED_V1"
+
+    def video_proof_fields(a):
+        proof = a.get("provider_proof")
+        return type(proof) is dict and (video_proof(a) or any(
+            k in proof for k in ("reference_receipt_sha256", "reference_asset_id", "source_audio")))
+
+    def motion_asset(a, scene):
+        if type(a) is not dict or a.get("realization_claim") is not False:
+            return False
+        if a.get("media_kind") == "image":
+            return a.get("mime_type") in ("image/png", "image/jpeg", "image/webp") and not video_proof_fields(a)
+        if a.get("media_kind") != "video" or a.get("mime_type") != "video/mp4":
+            return False
+        if a.get("asset_origin") in ("HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE", "LOCAL_IMPORTED_PREVIEW"):
+            return "provider_proof" not in a
+        if a.get("asset_origin") != "PROVIDER_GENERATED" or not video_proof(a):
+            return False
+        proof = a["provider_proof"]
+        return (proof.get("provider") == "google_flow"
+                and proof.get("scene_id") == scene.get("scene_id")
+                and proof.get("package_sha256") == manifest["package_sha256"]
+                and proof.get("frame_count") == scene.get("duration_frames")
+                and proof.get("duration_seconds") == scene.get("duration_seconds")
+                and proof.get("fps") == manifest.get("video_verification", {}).get("fps")
+                and proof.get("source_audio") == "OMITTED"
+                and proof.get("watermark_visible") is True
+                and proof.get("provider_attested") is False
+                and proof.get("verification_scope") == "PINNED_OBSERVED_VIDEO_RECEIPT_AND_LOCAL_BYTES"
+                and proof.get("rights_status") == "UNKNOWN"
+                and proof.get("product_evidence") == "NOT_ESTABLISHED"
+                and all(type(proof.get(k)) is str and len(proof[k]) == 64
+                        and all(c in "0123456789abcdef" for c in proof[k])
+                        for k in ("intent_sha256", "receipt_sha256", "reference_sha256", "reference_receipt_sha256")))
+
     if manifest["schema_version"] == "E01PackageManifest.v1":
         need(not (type(assets) is list and any(type(a) is dict and
-                  ("media_kind" in a or "mime_type" in a) for a in assets)),
+                  ("media_kind" in a or "mime_type" in a or video_proof_fields(a)) for a in assets)),
              "package advisory motion schema downgrade")
     else:
-        need(type(assets) is list and any(type(a) is dict and a.get("media_kind") == "video" for a in assets)
-             and [a.get("scene_id") for a in assets if type(a) is dict] ==
-                 [scene.get("scene_id") for scene in manifest["scene_timeline"]]
-             and all(type(a) is dict and a.get("realization_claim") is False and ((a.get("media_kind") == "video" and a.get("mime_type") == "video/mp4"
-                                          and a.get("asset_origin") in ("HUMAN_SUPPLIED", "SYNTHETIC_FIXTURE", "LOCAL_IMPORTED_PREVIEW")
-                                          and "provider_proof" not in a) or
-                                         (a.get("media_kind") == "image" and a.get("mime_type") in ("image/png", "image/jpeg", "image/webp")))
-                     for a in assets), "package advisory motion source binding")
+        timeline = manifest.get("scene_timeline")
+        need(type(assets) is list and type(timeline) is list and len(assets) == len(timeline)
+             and type(manifest.get("video_verification")) is dict
+             and all(type(a) is dict for a in assets) and all(type(scene) is dict for scene in timeline)
+             and any(a.get("media_kind") == "video" for a in assets)
+             and [a.get("scene_id") for a in assets] == [scene.get("scene_id") for scene in timeline]
+             and all(motion_asset(a, scene) for a, scene in zip(assets, timeline)),
+             "package advisory motion source binding")
     owner = package.get("schema") == "A03OwnerDirectPackage.v1"
     direct = package.get("schema_version") == "A03DirectProductionPackage.v1"
     need(owner or direct or package.get("schema_version") == "A03BrainProductionPackage.v1", "package advisory schema")
@@ -363,6 +401,22 @@ def package_preflight_advisory(package, manifest, *, source_brief=None):
     need(all(manifest.get(k) is False for k in ("generation_performed", "realization_claim", "native_witness_reverified")),
          "package advisory premature effect")
     spec = ProductionPackageSpec.from_dict(package["production_spec" if owner else "spec"])
+    if manifest["schema_version"] == "E01PackageManifest.v2":
+        fps = manifest["video_verification"].get("fps")
+        need(type(fps) is int and fps > 0 and len(timeline) == len(spec.scenes),
+             "package advisory motion timeline binding")
+        start = 0
+        for scene, entry in zip(spec.scenes, timeline):
+            frames = Fraction(str(scene.duration_seconds)) * fps
+            need(frames.denominator == 1 and frames > 0
+                 and entry.get("scene_id") == scene.scene_id and entry.get("order") == scene.order
+                 and entry.get("duration_seconds") == scene.duration_seconds
+                 and entry.get("duration_frames") == int(frames) and entry.get("start_frame") == start
+                 and entry.get("script_segments") == [seg.to_dict() for seg in spec.script if seg.scene_id == scene.scene_id],
+                 "package advisory motion timeline binding")
+            start += int(frames)
+        need(start == manifest["video_verification"].get("frame_count"),
+             "package advisory motion timeline binding")
     pin = package["selection" if owner else "selected_pin"]
     source_digest = pin["source_brief_digest"]
     native = None
