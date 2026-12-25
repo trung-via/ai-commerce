@@ -148,7 +148,18 @@ def authorize(owner, completed):
             "DIRECT_COMPLETION_BINDING")
 
 
+def require_completed_journal(db, completed):
+    records = db.execute("SELECT body FROM journal WHERE key=? AND kind=?",
+                         (completed.spec.idempotency_key, completed.schema_version)).fetchall()
+    require(len(records) == 1 and json.loads(records[0]["body"]) == completed.to_dict(),
+            "DIRECT_COMPLETED_JOURNAL_MISMATCH")
+
+
 def _predecessor(owner, h, index):
+    # The only preceding edges are A04->E01 (index 1) and E01->A08
+    # (index 2). Route order strictly decreases; never follow arbitrary links.
+    require(index in (1, 2) and h.route_id == ROUTES[index],
+            "DIRECT_PREDECESSOR_ROUTE_MISMATCH")
     peer = _peer(owner, ROUTES[index - 1])
     with peer._read_database() as db:
         row = db.execute("SELECT * FROM outbox WHERE key=?", (h.predecessor_key,)).fetchone()
@@ -174,6 +185,8 @@ def _predecessor(owner, h, index):
             and records["DirectLocalInvocation.v1"] == witness
             and records["ProductionStageReceipt.v1"] == event.receipt.to_dict()
             and event.receipt.artifact_ref == h.producer_ref
+            and event.receipt.execution_ref == witness.get("execution_ref")
+            and event.receipt.receipt_ref == "local:receipt:" + h.predecessor_key
             and witness.get("artifact_ref") == h.producer_ref
             and witness.get("artifact_sha256") == h.producer_sha256
             and completed.spec.idempotency_key == h.predecessor_key,
@@ -188,6 +201,10 @@ def _predecessor(owner, h, index):
                  "video": str(_root(peer, h.a10_request_sha256) / "e01" / "video.mp4")}
     require(bytes_digest(raw) == h.producer_sha256
             and witness == _witness(peer, completed, value), "DIRECT_PREDECESSOR_MISMATCH")
+    if index == 2:
+        # A standalone A08 dispatch/replay must also verify the original A04
+        # journal link, not merely the immediate E01 output and source readiness.
+        _predecessor(peer, before, index - 1)
     # The successor invokes its own actual source consumer on these exact bytes.
     # No legacy receipt interpretation, no second rendering to verify evidence.
 

@@ -1843,6 +1843,7 @@ class ProductionPipelineOrchestrator:
         receiver_receipt = None
         if spec.direct_handoff is not None:
             from . import direct_local_lifecycle
+            direct_local_lifecycle.require_completed_journal(db, completed)
             expected, receiver_receipt = direct_local_lifecycle.readback(self, completed)
             records = db.execute("SELECT body FROM journal WHERE key=? AND kind=?",
                                  (spec.idempotency_key, "DirectLocalInvocation.v1")).fetchall()
@@ -2078,6 +2079,9 @@ class ProductionPipelineOrchestrator:
                 require(type(row["attempts"]) is int and 0 <= row["attempts"] <= 3, "RETRY_BOUND")
                 self._authorize_completed(completed)
                 reprove_assumption(completed)
+                if completed.spec.direct_handoff is not None:
+                    from . import direct_local_lifecycle
+                    direct_local_lifecycle.require_completed_journal(db, completed)
                 if row["witness"] is not None:
                     if completed.spec.local_handoff is not None:
                         a03_readback = completed

@@ -133,6 +133,36 @@ def test_foreign_predecessor_and_tampered_journal_fail_readback(direct, tmp_path
     monkeypatch.setattr(lane.assisted, "export_a03_package", forbidden)
     with pytest.raises(OrchestrationError, match="DIRECT_PREDECESSOR_MISMATCH"):
         lane.verified_input(peer, completed)
+    # Standalone final-route dispatch/resume must prove the whole chain,
+    # not merely the still-valid immediate E01 result. No record repair.
+    final = lane._peer(owner, lane.ROUTES[2])
+    final_key = result[2].completed.spec.idempotency_key
+    def snapshot():
+        with sqlite3.connect(owner._state_dir / "production.sqlite") as db:
+            return rows(owner), db.execute("SELECT * FROM journal ORDER BY seq").fetchall()
+    prior = snapshot()
+    with pytest.raises(OrchestrationError, match="DIRECT_PREDECESSOR_MISMATCH"):
+        final.dispatch_local(final_key)
+    with pytest.raises(OrchestrationError, match="DIRECT_PREDECESSOR_MISMATCH"):
+        final.resume_local()
+    assert snapshot() == prior
+
+
+def test_direct_own_completed_journal_tamper_rejects_no_mutation(direct, tmp_path, monkeypatch):
+    owner, key, assets, grants = prepare(direct, tmp_path)
+    result = run(owner, key, assets, grants)
+    final = lane._peer(owner, lane.ROUTES[2])
+    final_key = result[2].completed.spec.idempotency_key
+    with sqlite3.connect(owner._state_dir / "production.sqlite") as db:
+        db.execute("UPDATE journal SET body=? WHERE key=? AND kind=?",
+                   ("{}", final_key, "ProductionStageCompleted.v1"))
+    before = rows(owner)
+    def forbidden(*args, **kwargs):
+        pytest.fail("tampered completion replayed")
+    monkeypatch.setattr(lane.assisted, "export_a03_package", forbidden)
+    with pytest.raises(OrchestrationError, match="DIRECT_COMPLETED_JOURNAL_MISMATCH"):
+        final.dispatch_local(final_key)
+    assert rows(owner) == before
 
 
 def test_direct_after_witness_before_receipt_readback_resumes(direct, tmp_path, monkeypatch):
