@@ -110,15 +110,16 @@ def build_parser() -> argparse.ArgumentParser:
     comp_inspect.add_argument("--composition-id", required=True, help="composition:<sha256> ID")
     comp_inspect.add_argument("--revision", type=int, default=1, help="Revision number (default: 1)")
 
-    r_run = commands.add_parser("render-run", help="Render a composition or source still to playable H.264 MP4")
+    r_run = commands.add_parser("render-run", help="Render a composition or local media to playable H.264 MP4")
     r_run.add_argument("--out-dir", type=Path, required=True, help="Artifact / render registry root")
     r_target = r_run.add_mutually_exclusive_group(required=True)
     r_target.add_argument("--composition-id", help="Stored composition ID")
-    r_target.add_argument("--source", type=Path, help="Direct image source file to render")
+    r_target.add_argument("--source", type=Path, help="Direct local source file to render")
     r_run.add_argument("--revision", type=int, default=1, help="Composition revision (default: 1)")
     r_run.add_argument("--job-id", help="Optional render job ID")
     r_run.add_argument("--silence", action="store_true", help="Add 48 kHz stereo AAC silent audio stream")
-    r_run.add_argument("--mime-type", choices=("image/png", "image/jpeg", "image/webp"), default="image/png")
+    r_run.add_argument("--motion", action="store_true", help="Opt in to whole CFR H264 MP4 clips; source audio is omitted")
+    r_run.add_argument("--mime-type", choices=("image/png", "image/jpeg", "image/webp", "video/mp4"), default="image/png")
     r_run.add_argument("--width", type=int, default=64)
     r_run.add_argument("--height", type=int, default=96)
     r_run.add_argument("--fps", type=int, default=24)
@@ -383,10 +384,17 @@ def _render_command(args: argparse.Namespace) -> dict:
         comp_store = CompositionStore(args.out_dir)
         comp = comp_store.load(args.composition_id, args.revision)
         ref = comp_store.revision_ref(comp.composition_id, comp.revision)
-        plan = composition_to_render_plan(comp, silence=args.silence, composition_ref=ref)
+        plan = composition_to_render_plan(comp, silence=args.silence, composition_ref=ref,
+                                          allow_motion=getattr(args, "motion", False))
     elif getattr(args, "source", None):
+        motion = args.mime_type == "video/mp4"
+        if motion and not getattr(args, "motion", False):
+            raise ValueError("MP4 requires explicit --motion")
         runner = LocalMediaRunner(registry)
-        manifest = runner.run(MediaRequest(mode="import", source_path=args.source, mime_type=args.mime_type))
+        request = MediaRequest(mode="import", source_path=args.source, mime_type=args.mime_type)
+        manifest = runner.import_file(request) if motion else runner.run(request)
+        if manifest.state != "SUCCEEDED":
+            raise ValueError("Local render source import did not succeed")
         source_ref = SourceMediaRef(
             canonical_bytes(manifest.result["artifact"]),
             runner.manifest_ref(manifest.job_id, manifest.attempt),
@@ -397,6 +405,7 @@ def _render_command(args: argparse.Namespace) -> dict:
             canvas=canvas,
             items=(RenderItem(source_ref, 0, args.duration_frames),),
             silence=args.silence,
+            contract_version=2 if motion else 1,
         )
     else:
         raise ValueError("Either --composition-id or --source is required")

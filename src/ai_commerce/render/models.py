@@ -76,8 +76,9 @@ class SourceMediaRef:
             raise ValueError("Source snapshot must be immutable bytes")
         artifact = strict_json(self._artifact_json)
         validate_record("MediaArtifact", artifact)
-        if artifact["kind"] != "image" or artifact["mime_type"] not in IMAGE_CODECS:
-            raise ValueError("Only PNG/JPEG/WebP still sources are supported")
+        if (artifact["kind"], artifact["mime_type"]) != ("video", "video/mp4") and (
+                artifact["kind"] != "image" or artifact["mime_type"] not in IMAGE_CODECS):
+            raise ValueError("Only PNG/JPEG/WebP still or MP4 video sources are supported")
         if ((self.manifest_ref is None) != (self.manifest_digest is None)):
             raise ValueError("Source manifest ref and digest must be supplied together")
         if self.manifest_ref is not None:
@@ -138,10 +139,10 @@ class RenderItem:
 
 @dataclass(frozen=True)
 class RenderPlan:
-    """C06 v1 supports a contiguous ordered still track, plus optional silence.
+    """C06 v1 remains a contiguous ordered still track, plus optional silence.
 
-    Gaps, overlaps, video, text and transitions fail explicitly. A future fan-in
-    maps C03 into this contract; no C03 serialization is assumed here.
+    V2 opt-in supports whole local MP4 clips with exact frame count and CFR
+    at the canvas rate. No trims, loops, speed changes, audio passthrough or gaps.
     """
     canvas: Canvas
     items: tuple[RenderItem, ...]
@@ -149,6 +150,7 @@ class RenderPlan:
     composition_ref: str | None = None
     composition_sha256: str | None = None
     composition_revision: int | None = None
+    contract_version: int = 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.canvas, Canvas) or type(self.items) is not tuple:
@@ -157,11 +159,17 @@ class RenderPlan:
             raise ValueError("ASSET_REQUIRED: supply at least one validated still")
         if type(self.silence) is not bool:
             raise ValueError("silence must be boolean")
+        if type(self.contract_version) is not int or self.contract_version not in (1, 2):
+            raise ValueError("Unsupported renderer plan version")
         end = 0
         for item in self.items:
             if not isinstance(item, RenderItem) or item.start_frame != end:
                 raise ValueError("Still items must be ordered and contiguous from frame zero")
+            if item.source.artifact["kind"] == "video" and self.contract_version != 2:
+                raise ValueError("Video requires explicit RenderPlan v2")
             end += item.duration_frames
+        if self.contract_version == 2 and not any(i.source.artifact["kind"] == "video" for i in self.items):
+            raise ValueError("RenderPlan v2 requires a video item")
         lineage = (self.composition_ref, self.composition_sha256, self.composition_revision)
         if any(x is not None for x in lineage):
             if (not isinstance(self.composition_ref, str) or not self.composition_ref.strip()
@@ -178,7 +186,7 @@ class RenderPlan:
         return sha256_bytes(canonical_bytes(self.to_dict()))
 
     def to_dict(self) -> dict:
-        return {"contract_version": 1, "canvas": self.canvas.to_dict(),
+        return {"contract_version": self.contract_version, "canvas": self.canvas.to_dict(),
                 "items": [x.to_dict() for x in self.items], "silence": self.silence,
                 "composition_ref": self.composition_ref,
                 "composition_sha256": self.composition_sha256,
@@ -188,14 +196,14 @@ class RenderPlan:
     def from_dict(cls, record: dict) -> RenderPlan:
         fields(record, {"contract_version", "canvas", "items", "silence", "composition_ref",
                         "composition_sha256", "composition_revision"})
-        if type(record["contract_version"]) is not int or record["contract_version"] != 1:
+        if type(record["contract_version"]) is not int or record["contract_version"] not in (1, 2):
             raise ValueError("Unsupported renderer plan version")
         if not isinstance(record["items"], list):
             raise ValueError("Expected ordered items")
         return cls(Canvas.from_dict(record["canvas"]),
                    tuple(RenderItem.from_dict(x) for x in record["items"]), record["silence"],
                    record["composition_ref"], record["composition_sha256"],
-                   record["composition_revision"])
+                   record["composition_revision"], record["contract_version"])
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import uuid
 from pathlib import Path
+from fractions import Fraction
 from typing import Protocol
 
 from ai_commerce.core.provenance import canonical_bytes, sha256_bytes, timestamp_utc
@@ -102,7 +103,7 @@ class FFmpegRenderer:
             if len(parts) >= 2 and re.fullmatch(r"[VAS][A-Z.]{5}", parts[0]):
                 decoders.add(parts[1])
         tools["decoders"] = sorted(decoders)
-        required_decoders = {"h264"} | {IMAGE_CODECS[m] for m in source_mimes} | ({"aac"} if silence else set())
+        required_decoders = {"h264"} | {IMAGE_CODECS[m] for m in source_mimes if m in IMAGE_CODECS} | ({"aac"} if silence else set())
         if required_decoders - decoders:
             raise RenderError("ENVIRONMENT_DECODER_UNAVAILABLE",
                               "FFmpeg lacks required decoder(s): " + ", ".join(sorted(required_decoders - decoders)),
@@ -136,22 +137,70 @@ class FFmpegRenderer:
             raise RenderError("SOURCE_INVALID", str(exc), "SOURCE") from exc
         return paths
 
+    def _verify_motion_sources(self, plan, sources, tools, runner):
+        # Only V2 contains video. Probe exact timing rather than silently
+        # letting the fps filter duplicate/drop frames or concat hide a short clip.
+        for item, path in zip(plan.items, sources):
+            if item.source.artifact["kind"] != "video":
+                continue
+            raw = runner.run([
+                tools["ffprobe"], "-v", "error", "-protocol_whitelist", "file",
+                "-enable_drefs", "0", "-select_streams", "v", "-show_streams",
+                "-show_frames", "-show_entries",
+                "stream=codec_name,codec_type,avg_frame_rate,r_frame_rate,time_base,duration_ts,start_pts:frame=best_effort_timestamp",
+                "-of", "json", "-i", str(path),
+            ], "MOTION_SOURCE_TIMING")
+            try:
+                data = strict_json(raw)
+                streams, frames = data["streams"], data["frames"]
+                if len(streams) != 1:
+                    raise ValueError("Expected exactly one video stream")
+                stream, fps = streams[0], plan.canvas.fps
+                tb = Fraction(stream["time_base"])
+                if (stream["codec_name"] != "h264" or stream["codec_type"] != "video"
+                        or Fraction(stream["avg_frame_rate"]) != fps
+                        or Fraction(stream["r_frame_rate"]) != fps
+                        or tb <= 0 or int(stream["start_pts"]) != 0
+                        or len(frames) != item.duration_frames
+                        or int(stream["duration_ts"]) * tb != Fraction(item.duration_frames, fps)
+                        or any(int(f["best_effort_timestamp"]) * tb != Fraction(i, fps)
+                               for i, f in enumerate(frames))):
+                    raise ValueError("Whole H264 clip must match canvas FPS and exact frame timeline")
+            except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                raise RenderError("MOTION_SOURCE_TIMING_INVALID", str(exc), "SOURCE") from exc
+
     def _argv(self, plan: RenderPlan, sources: list[Path], tools: dict, output: Path) -> list[str]:
         c = plan.canvas
         argv = [tools["ffmpeg"], "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-n",
                 "-filter_complex_threads", "1"]
         for item, path in zip(plan.items, sources):
-            argv += ["-err_detect", "explode", "-protocol_whitelist", "file", "-f", "image2",
-                     "-pattern_type", "none", "-loop", "1", "-framerate", str(c.fps),
-                     "-c:v", IMAGE_CODECS[item.source.artifact["mime_type"]], "-i", str(path)]
+            if item.source.artifact["kind"] == "video":
+                argv += ["-err_detect", "explode", "-protocol_whitelist", "file", "-enable_drefs", "0",
+                         "-c:v", "h264", "-i", str(path)]
+            else:
+                argv += ["-err_detect", "explode", "-protocol_whitelist", "file", "-f", "image2",
+                         "-pattern_type", "none", "-loop", "1", "-framerate", str(c.fps),
+                         "-c:v", IMAGE_CODECS[item.source.artifact["mime_type"]], "-i", str(path)]
         if plan.silence:
             argv += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
         filters = []
         for index, item in enumerate(plan.items):
+            timing = (f"trim=end_frame={item.duration_frames},setpts=N/({c.fps}*TB)"
+                      if item.source.artifact["kind"] == "video" else
+                      f"fps={c.fps},trim=end_frame={item.duration_frames},setpts=PTS-STARTPTS")
+            if item.source.artifact["kind"] == "video":
+                # Respect display aspect ratio (including non-square source
+                # pixels). The scale expressions fit the display geometry into
+                # an even output raster before normalizing SAR to 1.
+                dar = "(iw/ih*if(gt(sar,0),sar,1))"
+                scale = (f"scale=w='max(2,trunc(min({c.width},{c.height}*{dar})/2)*2)':"
+                         f"h='max(2,trunc(min({c.height},{c.width}/{dar})/2)*2)'")
+            else:
+                scale = f"scale={c.width}:{c.height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
             filters.append(
-                f"[{index}:v]scale={c.width}:{c.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                f"[{index}:v]{scale},"
                 f"pad={c.width}:{c.height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,setparams=range=tv,format=yuv420p,"
-                f"fps={c.fps},trim=end_frame={item.duration_frames},setpts=PTS-STARTPTS[s{index}]"
+                f"{timing}[s{index}]"
             )
         labels = "".join(f"[s{i}]" for i in range(len(plan.items)))
         filters.append(labels + f"concat=n={len(plan.items)}:v=1:a=0[video]")
@@ -288,6 +337,7 @@ class FFmpegRenderer:
                     sources = self._sources(plan)
                     self._detect(tools, runner, silence=plan.silence,
                                  source_mimes=tuple(x.source.artifact["mime_type"] for x in plan.items))
+                    self._verify_motion_sources(plan, sources, tools, runner)
                     movie, thumb = directory / "output.mp4", directory / "thumbnail.png"
                     runner.run(self._argv(plan, sources, tools, movie), "ENCODE")
                     output = verify_mp4(movie, plan, tools, runner)
@@ -345,7 +395,7 @@ class FFmpegRenderer:
                     raise ValueError("Diagnostics checksum mismatch")
                 strict_json(raw)
             if record["state"] == "SUCCEEDED":
-                self._sources(plan)
+                sources = self._sources(plan)
                 output, thumb = record["output"], record["thumbnail"]
                 if hash_file(self.registry.safe_path(thumb["ref"])) != (thumb["sha256"], thumb["size_bytes"]):
                     raise RenderError("OUTPUT_CORRUPT", "Stored output SHA256/size mismatch", "REOPEN")
@@ -353,9 +403,14 @@ class FFmpegRenderer:
                 if not tools["ffmpeg"] or not tools["ffprobe"]:
                     raise RenderError("ENVIRONMENT_TOOL_UNAVAILABLE", "Reopen verification requires local FFmpeg and ffprobe", "REOPEN")
                 with tempfile.TemporaryDirectory(prefix=".render-reopen-", dir=self.registry.root) as temp:
+                    reopen_runner = ToolRunner(Path(temp), self.timeout, [])
+                    if plan.contract_version == 2:
+                        self._verify_motion_sources(plan, sources, tools, reopen_runner)
                     observed = verify_mp4(self.registry.safe_path(output["ref"]), plan, tools,
-                                          ToolRunner(Path(temp), self.timeout, []),
+                                          reopen_runner,
                                           expected_identity=(output["sha256"], output["size_bytes"]))
+                if plan.contract_version == 2:
+                    self._sources(plan)
                 if observed != output:
                     raise RenderError("OUTPUT_CORRUPT", "Reopened stream/duration evidence differs", "REOPEN")
                 validate_media_file(self.registry.safe_path(thumb["ref"]), "image/png")
