@@ -38,15 +38,16 @@ def video_hashes(path):
     return [line.rsplit(b",", 1)[-1].strip() for line in raw.splitlines() if not line.startswith(b"#")]
 
 
-def test_pcm_and_srt_mux_reopen_no_claim(tmp_path, monkeypatch):
+@pytest.mark.parametrize("origin", ["SYNTHETIC_FIXTURE", "LOCAL_IMPORTED_PREVIEW"])
+def test_pcm_and_srt_mux_reopen_no_claim(tmp_path, monkeypatch, origin):
     import socket
     monkeypatch.setattr(socket, "create_connection", lambda *_a, **_k: pytest.fail("Network attempted"))
     audio = wav(tmp_path / "fixture.wav")
     srt = captions(tmp_path / "fixture.srt")
-    output = run(tmp_path, audio_wav=audio, audio_origin="SYNTHETIC_FIXTURE",
-                 subtitles_srt=srt, subtitle_origin="SYNTHETIC_FIXTURE")
+    output = run(tmp_path, audio_wav=audio, audio_origin=origin,
+                 subtitles_srt=srt, subtitle_origin=origin)
     assert output["state"] == "DELIVERED" and output["ffprobe_full_decode"]
-    assert output["audio_mode"] == "LOCAL_PCM_AAC" and output["audio_origin"] == "SYNTHETIC_FIXTURE"
+    assert output["audio_mode"] == "LOCAL_PCM_AAC" and output["audio_origin"] == origin and output["subtitle_origin"] == origin
     assert output["audio_activity"] == "NONZERO_PCM_NOT_SPEECH" and output["speech_sync"] == "NOT_ESTABLISHED"
     assert output["video_verification"]["frame_count"] == 48 and output["video_verification"]["audio"]["duration"] == "24"
     assert output["rights_status"] == "UNKNOWN" and output["realization_claim"] is False

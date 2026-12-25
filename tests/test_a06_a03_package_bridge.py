@@ -647,18 +647,24 @@ def _motion_clip(path, *, fps=2, frames=6):
     return path
 
 
-def test_real_mixed_motion_package_and_a08(tmp_path):
+@pytest.mark.parametrize("local_voice", [False, True])
+def test_real_mixed_motion_package_and_a08(tmp_path, local_voice):
     from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
     package, receipt, _ = make_owner(tmp_path)
     assets = stills(tmp_path)
     clip = _motion_clip(tmp_path / "motion.mp4")
-    assets["s1"] = {"path": str(clip), "asset_origin": "SYNTHETIC_FIXTURE"}
+    origin = "LOCAL_IMPORTED_PREVIEW" if local_voice else "SYNTHETIC_FIXTURE"
+    assets["s1"] = {"path": str(clip), "asset_origin": origin}
+    kwargs = {}
+    if local_voice:
+        from test_a06_m6_audio_srt_assisted import wav
+        kwargs = {"audio_wav": wav(tmp_path / "local-voice.wav"), "audio_origin": origin}
     srt = tmp_path / "captions.srt"
     srt.write_bytes(b"1\n00:00:00,000 --> 00:00:02,000\nFixture only\n")
     out = tmp_path / "mixed"
     result = run_package(package, assets, out, owner_receipt=receipt, width=64, height=96, fps=2,
                          silence=False, allow_motion=True, subtitles_srt=srt,
-                         subtitle_origin="SYNTHETIC_FIXTURE")
+                         subtitle_origin=origin, **kwargs)
     assert result["schema_version"] == "E01PackageManifest.v2"
     assert result["video_verification"]["frame_count"] == 48
     import subprocess
@@ -667,7 +673,13 @@ def test_real_mixed_motion_package_and_a08(tmp_path):
     assert len(pixels) == 6 * 64 * 96 * 3
     reds = [pixels[i * 64 * 96 * 3 + (48 * 64 + 32) * 3] for i in range(6)]
     assert all(a + 15 < b for a, b in zip(reds, reds[1:]))
-    assert result["video_verification"]["audio"] is None
+    if local_voice:
+        assert result["audio_origin"] == result["subtitle_origin"] == origin
+        assert result["audio_activity"] == "NONZERO_PCM_NOT_SPEECH"
+        assert result["speech_sync"] == "NOT_ESTABLISHED"
+        assert result["video_verification"]["audio"]["duration"] == "24"
+    else:
+        assert result["video_verification"]["audio"] is None
     assert result["ffprobe_full_decode"] is True
     assert result["realization_claim"] is result["generation_performed"] is False
     assert result["assets"][0]["media_kind"] == "video"
@@ -679,6 +691,10 @@ def test_real_mixed_motion_package_and_a08(tmp_path):
     bundle = export_a03_package(out, export, channel="tiktok")
     assert bundle == inspect_a03_package(export, source=out)
     assert bundle["disclosure"] is None
+    if local_voice:
+        assert bundle["audio_origin"] == bundle["subtitle_origin"] == origin
+        assert bundle["speech_sync"] == "NOT_ESTABLISHED"
+        assert bundle["inspection"]["publication_authority"] == "NONE"
     assert bundle["publication_status"] == "NOT_ATTEMPTED"
     assert b"Original clip audio omitted" in (export / "publish-instructions.md").read_bytes()
     assert (export / "subtitles.srt").read_bytes() == srt.read_bytes()

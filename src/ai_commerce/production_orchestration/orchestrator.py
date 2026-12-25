@@ -133,7 +133,16 @@ def _direct_owner_assumption_body(registration, *, product):
             and registration["job_id"] != _ASSUMPTION_REAL_JOB
             and registration["request"]["locale"] == "vi-VN"
             and registration["request"]["market"] == "VN"
-            and type(product) is str and product == "generic-cable-clip", "A10_DIRECT_ASSUMPTION_SCOPE")
+            and type(product) is str, "A10_DIRECT_ASSUMPTION_SCOPE")
+    # A named creative-only product must be pinned in the immutable request,
+    # not chosen after registration. Preserve historical cable-clip receipts
+    # byte-for-byte; an explicit named topic cannot fall through to that path.
+    topic = registration["request"]["topic"]
+    named = isinstance(topic, str) and topic.startswith("owner-assumption:")
+    require((named and bool(product) and product == product.strip() and
+             product.isprintable() and topic == "owner-assumption:" + product)
+            or (not named and product == "generic-cable-clip"),
+            "A10_DIRECT_ASSUMPTION_SCOPE")
     identity = {key: registration[key] for key in
                 ("request_sha256", "journey_id", "cycle_id", "job_id", "source_sha", "authorization_ref")}
     brief = {
@@ -146,6 +155,16 @@ def _direct_owner_assumption_body(registration, *, product):
         "product_ref": None, "source_refs": [],
         "selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED",
     }
+    if named:
+        brief.update(
+            objective=f"Prepare an internal Vietnamese creative preview of {product}.",
+            prompt=(f"Human-authorized provisional creative subject: {product}. "
+                    "Use existing, separately sourced assets only. Distinguish real photographs "
+                    "from AI illustration; verify any factual statement independently. "
+                    "No market SELECT, exact retail SKU, performance, demand, rights or commercial claim. "
+                    "No generation, publication or affiliate placement from this request."),
+            audience="Vietnamese viewers evaluating product design",
+        )
     require(intake_brief(brief) == brief, "A10_OWNER_ASSUMPTION_BRIEF")
     return {**identity, "schema_version": _DIRECT_OWNER_ASSUMPTION, "product": product,
             "selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED",
