@@ -1,0 +1,9 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "direct-local-lifecycle",
+  "sources": ["src/ai_commerce/production_orchestration/direct_local_lifecycle.py"],
+  "tests": ["tests/test_direct_local_lifecycle.py"],
+  "acs": ["PRODUCTION.direct-local-lifecycle"],
+  "consumers": ["src/ai_commerce/production_orchestration/orchestrator.py"],
+  "contracts": []
+}

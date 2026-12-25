@@ -4,10 +4,9 @@
   "sources": [
     "src/ai_commerce/production_orchestration/__init__.py",
     "src/ai_commerce/production_orchestration/contracts.py",
-    "src/ai_commerce/production_orchestration/orchestrator.py",
-    "src/ai_commerce/production_orchestration/direct_local_lifecycle.py"
+    "src/ai_commerce/production_orchestration/orchestrator.py"
   ],
-  "tests": ["tests/test_production_orchestration.py", "tests/test_direct_local_lifecycle.py"],
+  "tests": ["tests/test_production_orchestration.py"],
   "acs": ["PRODUCTION.orchestration-p0"],
   "consumers": [
     "src/ai_commerce/opportunity/bridge/briefs.py",

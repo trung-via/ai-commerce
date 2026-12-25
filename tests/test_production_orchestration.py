@@ -352,8 +352,8 @@ def test_manifest_uses_real_registered_source_owners_and_test_closure():
     manifest_path = "work_items/mt01-components/production-orchestration.json"
     manifest = json.loads((ROOT / manifest_path).read_bytes())
     assert manifest["sources"] == [f"src/ai_commerce/production_orchestration/{name}.py"
-                                   for name in ("__init__", "contracts", "orchestrator", "direct_local_lifecycle")]
-    assert manifest["tests"] == ["tests/test_production_orchestration.py", "tests/test_direct_local_lifecycle.py"]
+                                   for name in ("__init__", "contracts", "orchestrator")]
+    assert manifest["tests"] == ["tests/test_production_orchestration.py"]
     assert manifest["acs"] == ["PRODUCTION.orchestration-p0"]
     route_paths = {path for _, path in CONSUMER_ROUTES.values()}
     assert set(manifest["consumers"]) <= route_paths

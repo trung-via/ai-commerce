@@ -212,3 +212,25 @@ def test_direct_interrupted_process_reservation_expires_unknown(direct, tmp_path
     monkeypatch.setattr(time, "time", lambda: now + 301)
     assert [r.status for r in run(owner, key, assets, grants)] == ["SUCCESS", "UNKNOWN"]
     assert calls == [1] and rows(owner)[-1][1:3] == ("UNKNOWN", 1)
+
+def test_direct_owner_manifest_registers_new_source_test_and_existing_consumer():
+    from ai_commerce.engineering.impact_v21 import validate_component_onboarding_manifest
+    from ai_commerce.engineering.minimum_test import TestGroup, approved_groups
+    root = Path(__file__).resolve().parents[1]
+    path = "work_items/mt01-components/direct-local-lifecycle.json"
+    manifest = json.loads((root / path).read_bytes())
+    incumbent_path = "work_items/mt01-components/production-orchestration.json"
+    incumbent = json.loads((root / incumbent_path).read_bytes())
+    assert manifest["sources"] == ["src/ai_commerce/production_orchestration/direct_local_lifecycle.py"]
+    assert manifest["tests"] == ["tests/test_direct_local_lifecycle.py"]
+    assert manifest["consumers"] == ["src/ai_commerce/production_orchestration/orchestrator.py"]
+    assert set(manifest["consumers"]) <= set(incumbent["sources"])
+    groups = (*approved_groups(), TestGroup(incumbent["component"], tuple(incumbent["tests"]),
+              tuple(incumbent["acs"]), tuple(incumbent["sources"]),
+              tuple(incumbent["consumers"]), (incumbent_path,)))
+    changed = (*manifest["sources"], *manifest["tests"], path)
+    baseline = tuple(p for g in groups for p in (*g.paths, *g.tests, *g.consumers, *g.contracts))
+    result = validate_component_onboarding_manifest(manifest, manifest_path=path,
+        changed_paths=changed, base_paths=baseline, existing_groups=groups,
+        allowed_paths=changed, root=root)
+    assert result["status"] == "VALIDATED_DATA_ONLY_NOT_VERIFICATION_PASS"
