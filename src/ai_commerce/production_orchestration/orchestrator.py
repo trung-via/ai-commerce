@@ -1453,6 +1453,10 @@ class ProductionPipelineOrchestrator:
     def _authorize_completed(self, completed: ProductionStageCompleted) -> None:
         grant = self._grant()
         spec = completed.spec
+        if spec.direct_handoff is not None:
+            from . import direct_local_lifecycle
+            direct_local_lifecycle.authorize(self, completed)
+            return
         if spec.local_handoff is not None:
             handoff = spec.local_handoff
             require((handoff.journey_id, handoff.cycle_id, handoff.job_id, handoff.source_sha,
@@ -1521,6 +1525,9 @@ class ProductionPipelineOrchestrator:
     def _verified_input(self, completed: ProductionStageCompleted) -> bytes:
         self._authorize_completed(completed)
         spec = completed.spec
+        if spec.direct_handoff is not None:
+            from . import direct_local_lifecycle
+            return direct_local_lifecycle.verified_input(self, completed)
         if spec.local_handoff is not None:
             handoff = spec.local_handoff
             if spec.stage_id == _OWNER_ASSUMPTION_STAGE:
@@ -1834,7 +1841,15 @@ class ProductionPipelineOrchestrator:
         witness = json.loads(row["witness"])
         spec = completed.spec
         receiver_receipt = None
-        if spec.local_handoff is not None:
+        if spec.direct_handoff is not None:
+            from . import direct_local_lifecycle
+            expected, receiver_receipt = direct_local_lifecycle.readback(self, completed)
+            records = db.execute("SELECT body FROM journal WHERE key=? AND kind=?",
+                                 (spec.idempotency_key, "DirectLocalInvocation.v1")).fetchall()
+            require(witness == expected and len(records) == 1
+                    and json.loads(records[0]["body"]) == witness, "INVOCATION_WITNESS_MISMATCH")
+            artifact = expected["artifact_ref"]
+        elif spec.local_handoff is not None:
             artifact = str(local_path(self._state_dir / "creative" / "briefs" / (spec.output_sha256 + ".json")))
             expected = {"schema_version": "A03LocalInvocation.v1", "completed_sha256": completed.sha256,
                 "consumer_id": spec.consumer_id, "execution_ref": "local:a03:" + spec.idempotency_key,
@@ -2017,6 +2032,11 @@ class ProductionPipelineOrchestrator:
         else:
             require(ProductionStageDispatched.from_dict(json.loads(row["dispatched"])) == event,
                     "DISPATCH_RECEIPT_BINDING")
+            if spec.direct_handoff is not None:
+                records = db.execute("SELECT body FROM journal WHERE key=? AND kind=?",
+                                     (spec.idempotency_key, receipt.schema_version)).fetchall()
+                require(len(records) == 1 and json.loads(records[0]["body"]) == receipt.to_dict(),
+                        "DISPATCH_RECEIPT_BINDING")
         return DispatchResult(status="SUCCESS", accepted_consumer=spec.consumer_id, event=event,
                               completed=completed, receiver_receipt=receiver_receipt)
 
@@ -2087,7 +2107,8 @@ class ProductionPipelineOrchestrator:
                     return DispatchResult(status=state, completed=completed, reason=reason)
                 is_a04 = completed.spec.package_handoff is not None
                 is_pulse = completed.spec.pulse_handoff is not None
-                prefix = "local:pulse:" if is_pulse else ("local:a04:" if is_a04 else "local:a03:")
+                is_direct = completed.spec.direct_handoff is not None
+                prefix = "local:direct:" if is_direct else ("local:pulse:" if is_pulse else ("local:a04:" if is_a04 else "local:a03:"))
                 execution_ref = prefix + key
                 db.execute("UPDATE outbox SET state='RUNNING',attempts=?,lease_until=? WHERE key=?",
                            (attempts, time.time() + self._lease_seconds, key))
@@ -2107,7 +2128,10 @@ class ProductionPipelineOrchestrator:
         try:
             self._authorize_completed(completed)
             reprove_assumption(completed)
-            if is_pulse:
+            if is_direct:
+                from . import direct_local_lifecycle
+                witness = direct_local_lifecycle.invoke(self, completed, raw)
+            elif is_pulse:
                 witness = self._invoke_pulse(completed, raw)
             elif is_a04:
                 witness = self._invoke_a04(completed, raw)
@@ -2123,8 +2147,8 @@ class ProductionPipelineOrchestrator:
                 self._journal(db, key, "UNKNOWN", {"reason": "RECEIVER_UNRESOLVED"})
             return DispatchResult(status="UNKNOWN", completed=completed, reason="RECEIVER_UNRESOLVED")
         witness_kind = (
-            "A04PulseLocalInvocation.v1" if is_pulse
-            else ("A04LocalInvocation.v1" if is_a04 else "A03LocalInvocation.v1")
+            "DirectLocalInvocation.v1" if is_direct else ("A04PulseLocalInvocation.v1" if is_pulse
+            else ("A04LocalInvocation.v1" if is_a04 else "A03LocalInvocation.v1"))
         )
         try:
             with self._database() as db:
