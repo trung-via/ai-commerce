@@ -127,7 +127,8 @@ def _owner_assumption_body(*, registration, approval_sha256, native_run_sha256, 
 
 
 
-def _direct_owner_assumption_body(registration, *, product, legacy_readback=False):
+def _direct_owner_assumption_body(registration, *, product, legacy_readback=False,
+                                  owner_editorial=None, product_advisory=None):
     """A new local-only provisional intake, not a research result or native Run."""
     require(registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED
             and registration["job_id"] != _ASSUMPTION_REAL_JOB
@@ -165,6 +166,10 @@ def _direct_owner_assumption_body(registration, *, product, legacy_readback=Fals
                     "No generation, publication or affiliate placement from this request."),
             audience="Vietnamese viewers evaluating product design",
         )
+    if owner_editorial is not None:
+        brief["owner_editorial"] = creative_briefs.owner_editorial_metadata(owner_editorial)
+    if product_advisory is not None:
+        brief["product_advisory"] = product_advisory
     require(intake_brief(brief) == brief, "A10_OWNER_ASSUMPTION_BRIEF")
     return {**identity, "schema_version": _DIRECT_OWNER_ASSUMPTION, "product": product,
             "selection_provenance": "OWNER_ASSUMPTION", "factual_status": "UNVERIFIED",
@@ -594,8 +599,22 @@ class ProductionPipelineOrchestrator:
         return digest({k: v for k, v in grant.to_dict().items() if k != "authorization_ref"})
 
 
-    @staticmethod
-    def _read_owner_assumption(db, request_sha256: str, registration: dict) -> dict | None:
+    def _product_advisory_path(self, sha):
+        require(type(sha) is str and re.fullmatch(r"[a-f0-9]{64}", sha) is not None,
+                "OWNER_PRODUCT_ADVISORY_PIN")
+        store = CreativeSidecarStore(CreativeStore(self._state_dir / "creative"))
+        return local_path(store._path("owner-product-advisory", sha))
+
+    def _read_owner_advisory(self, advisory):
+        from ai_commerce.product.pack import project_product_advisory
+        from ai_commerce.product.schemas import MAX_DOCUMENT_BYTES
+        require(type(advisory) is dict, "OWNER_PRODUCT_ADVISORY_INVALID")
+        raw = read_local(self._product_advisory_path(advisory.get("pack_sha256")), limit=MAX_DOCUMENT_BYTES)
+        require(canonical_bytes(project_product_advisory(raw)) == canonical_bytes(advisory),
+                "OWNER_PRODUCT_ADVISORY_MISMATCH")
+        return raw
+
+    def _read_owner_assumption(self, db, request_sha256: str, registration: dict) -> dict | None:
         rows = db.execute(
             "SELECT body FROM journal WHERE key=? AND kind=?", (request_sha256, _DIRECT_OWNER_ASSUMPTION if registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED
              else _OWNER_ASSUMPTION),
@@ -609,7 +628,12 @@ class ProductionPipelineOrchestrator:
                 "A10_OWNER_ASSUMPTION_TAMPERED")
         # Historical cable-clip records predate the named-topic convention;
         # preserve their exact old readback without admitting a new mismatch.
-        recomputed = (_direct_owner_assumption_body(registration, product=body.get("product"), legacy_readback=True)
+        brief = body.get("brief", {})
+        if registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED and "product_advisory" in brief:
+            self._read_owner_advisory(brief["product_advisory"])
+        recomputed = (_direct_owner_assumption_body(registration, product=body.get("product"), legacy_readback=True,
+                                                  owner_editorial=brief.get("owner_editorial"),
+                                                  product_advisory=brief.get("product_advisory"))
                       if registration["schema_version"] == _DIRECT_RESEARCH_REGISTERED else _owner_assumption_body(
             registration=registration, approval_sha256=body.get("approval_sha256"),
             native_run_sha256=body.get("native_run_sha256"),
@@ -778,7 +802,10 @@ class ProductionPipelineOrchestrator:
             revalidate()
             return completed, existing
 
-    def select_direct_owner_assumption(self, request_sha256: str, *, product: str):
+    def select_direct_owner_assumption(self, request_sha256: str, *, product: str,
+                                       owner_editorial=None, product_evidence_path=None,
+                                       product_evidence_sha256=None, product_evidence_id=None,
+                                       product_subject=None):
         """Trusted SOURCE_ONLY_LOCAL caller must bind actual Human approval in its grant.
 
         A direct registration must be fresh, with no accepted M00 or downstream
@@ -787,6 +814,18 @@ class ProductionPipelineOrchestrator:
         """
         grant = self._grant()
         require(grant.route_id == "a10-m05-to-a03", "A10_DIRECT_ASSUMPTION_SCOPE")
+        fields = (product_evidence_path, product_evidence_sha256, product_evidence_id, product_subject)
+        require(all(v is None for v in fields) or all(v is not None for v in fields), "OWNER_PRODUCT_ADVISORY_INPUT")
+        advisory = raw = None
+        if product_evidence_path is not None:
+            from ai_commerce.product.pack import project_product_advisory
+            from ai_commerce.product.schemas import MAX_DOCUMENT_BYTES
+            raw = read_local(product_evidence_path, limit=MAX_DOCUMENT_BYTES)
+            advisory = project_product_advisory(raw)
+            require(advisory["pack_sha256"] == product_evidence_sha256
+                    and advisory["pack_id"] == product_evidence_id and type(product_subject) is dict
+                    and canonical_bytes(advisory["subject"]) == canonical_bytes(product_subject),
+                    "OWNER_PRODUCT_ADVISORY_MISMATCH")
         with self._database() as db:
             registered, accepted = self._validate_a10_research_journal_rows(db)
             reg = registered.get(request_sha256)
@@ -799,13 +838,18 @@ class ProductionPipelineOrchestrator:
                     "A10_DIRECT_ASSUMPTION_M00_OCCUPIED")
             require(read_local(req_path, limit=256 * 1024 + 16) == artifact_bytes(reg["request"]) + b"\n",
                     "A10_RESEARCH_REQUEST_TAMPERED")
-            body = _direct_owner_assumption_body(reg, product=product)
+            body = _direct_owner_assumption_body(reg, product=product,
+                                                 owner_editorial=owner_editorial, product_advisory=advisory)
             completed = self._assumption_completed(body)
             key, slot = completed.spec.idempotency_key, self._base_slot(grant)
             rows = db.execute("SELECT * FROM outbox WHERE slot=? OR key=?", (slot, key)).fetchall()
             previous = self._read_owner_assumption(db, request_sha256, reg)
             if previous is None:
                 require(not rows, "A10_OWNER_ASSUMPTION_DOWNSTREAM_OCCUPIED")
+                if advisory is not None:
+                    self._write_immutable_bytes(self._product_advisory_path(advisory["pack_sha256"]), raw,
+                                                limit=MAX_DOCUMENT_BYTES)
+                    require(self._read_owner_advisory(advisory) == raw, "OWNER_PRODUCT_ADVISORY_MISMATCH")
                 self._journal(db, request_sha256, _DIRECT_OWNER_ASSUMPTION, body)
                 db.execute("INSERT INTO outbox(key,slot,completed,state) VALUES (?,?,?,'PENDING')",
                            (key, slot, canonical_bytes(completed.to_dict()).decode("utf-8")))

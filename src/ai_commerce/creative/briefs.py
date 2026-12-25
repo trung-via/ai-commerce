@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+import re
 
 from ai_commerce.contracts.schema import validate_record
 from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
@@ -41,6 +42,16 @@ def intake_brief(request: str | Mapping[str, Any], *, brief_id: str | None = Non
     for ref in brief.get("source_refs", []):
         require_text(ref, "source_refs")
     return brief
+
+
+def owner_editorial_metadata(value: object) -> dict:
+    """Owner-supplied draft text, not factual claims or approval to publish."""
+    if (type(value) is not dict or set(value) != {"title", "caption", "hashtags"}
+            or any(type(value[key]) is not str or "\x00" in value[key] for key in ("title", "caption"))
+            or type(value["hashtags"]) is not list
+            or any(type(tag) is not str or re.fullmatch(r"[\w-]+", tag) is None for tag in value["hashtags"])):
+        raise CreativeValidationError("OWNER_EDITORIAL_METADATA_INVALID")
+    return {"title": value["title"], "caption": value["caption"], "hashtags": list(value["hashtags"])}
 
 
 def brief_digest(brief: Mapping[str, Any]) -> str:

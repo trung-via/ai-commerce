@@ -234,3 +234,195 @@ def test_direct_owner_manifest_registers_new_source_test_and_existing_consumer()
         changed_paths=changed, base_paths=baseline, existing_groups=groups,
         allowed_paths=changed, root=root)
     assert result["status"] == "VALIDATED_DATA_ONLY_NOT_VERIFICATION_PASS"
+
+
+def test_owner_product_advisory_editorial_forward_and_portable_rejection(tmp_path, monkeypatch):
+    from ai_commerce.product import build_evidence_pack, write_evidence_pack
+    from ai_commerce.product.pack import project_product_advisory
+    from ai_commerce.production_orchestration.contracts import LocalAuthorization, bytes_digest
+    from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+    from ai_commerce.creative.brain_aggregate import direct_a03_inputs
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    from ai_commerce.core.provenance import canonical_bytes
+    from ai_commerce.affiliate_release.evidence_pack import build_affiliate_release_pack
+    from test_a03_brain_aggregate import make
+    from test_a12_integration import _sample_snapshot, CAPTURE
+    from test_a13_evidence_pack import standard_bundle
+
+    snapshot = _sample_snapshot(tmp_path, synthetic=True)
+    pack = build_evidence_pack(snapshot, ordinal=1, as_of=CAPTURE, generated_at=CAPTURE)
+    other = build_evidence_pack(snapshot, ordinal=2, as_of=CAPTURE, generated_at=CAPTURE)
+    pack_path, other_path = tmp_path / "a12.json", tmp_path / "other-a12.json"
+    write_evidence_pack(pack_path, pack)
+    write_evidence_pack(other_path, other)
+    raw = pack_path.read_bytes()
+    advisory = project_product_advisory(raw)
+    assert advisory["subject"]["synthetic"] is True
+    product = pack.listing["title"] + " (blue, size L; synthetic fixture)"
+    editorial = {"title": "Áo xanh: góc nhìn minh họa", "caption": "Bản nháp tiếng Việt.\nKhông phải kiểm nghiệm sản phẩm.",
+                 "hashtags": ["minhhọa", "thietke"]}
+    source = "3" * 40
+    grant = LocalAuthorization(journey_id="journey:editorial", cycle_id="direct", job_id="editorial-fixture",
+                               source_sha=source, authorization_ref="synthetic-owner-approval")
+    owner = ProductionPipelineOrchestrator(state_dir=tmp_path / "prod", source_sha=source, local_authorization=grant)
+    effects = ("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF")
+    req = dict(schema_version="A10ResearchRequest.v1", job_id=grant.job_id, source_sha=source,
+               objective="Synthetic editorial preview only", market="VN", locale="vi-VN", as_of=CAPTURE,
+               lookback_days=30, topic="owner-assumption:" + product, allowed_effects=list(effects))
+    pending = run_automation(req, base_dir=tmp_path / "a10", source_sha=source, state_dir=tmp_path / "a10",
+                             mode="brain-research", permissions=effects, production=owner, direct_research=True)
+    key = pending["research_request_sha256"]
+    args = dict(product=product, owner_editorial=editorial, product_evidence_path=pack_path,
+                product_evidence_sha256=bytes_digest(raw), product_evidence_id=pack.pack_id, product_subject=pack.subject)
+    for bad in ({"product_evidence_sha256": "0"*64}, {"product_evidence_id": other.pack_id},
+                {"product_evidence_path": other_path}, {"product_subject": other.subject},
+                {"product_subject": {**pack.subject, "ordinal": True}}, {"product_evidence_id": None},
+                {"owner_editorial": {**editorial, "hashtags": ["#unescaped"]}}):
+        with pytest.raises(ValueError):
+            owner.select_direct_owner_assumption(key, **(args | bad))
+    assert rows(owner) == [] and not owner._product_advisory_path(bytes_digest(raw)).exists()
+    assert owner.select_direct_owner_assumption(key, **args).status == "SUCCESS"
+    assert owner.select_direct_owner_assumption(key, **args).status == "SUCCESS"
+    with pytest.raises(OrchestrationError, match="ASSUMPTION_CONFLICT"):
+        owner.select_direct_owner_assumption(key, **(args | {"owner_editorial": {**editorial, "title": "Changed draft"}}))
+    stored = owner._product_advisory_path(bytes_digest(raw))
+    assert stored.read_bytes() == raw
+    # The original caller path may disappear; exact authorized custody persists.
+    pack_path.unlink()
+    task = acceptance.register_a03_direct_task(owner, key)
+    brief = task["request"]["brief"]
+    assert brief["owner_editorial"] == editorial and brief["product_advisory"] == advisory
+    assert brief["source_refs"] == task["request"]["evidence_refs"] == [] and brief["product_ref"] is None
+    body = make()
+    inputs = direct_a03_inputs(task)
+    body.update({k: inputs[k] for k in ("request_sha256", "reservation_id", "correlation_id")})
+    for draft in body["r2"]["explore"]:
+        draft["source_refs"] = []
+    body["r3"]["evidence_refs"] = []
+    body["r3"]["production_spec"]["attributions"] = []
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    assert accepted.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    store, _ = acceptance._direct_store(owner, key)
+    package_raw = store._path("brain-production-packages", accepted.package_sha256).read_bytes()
+    package = json.loads(package_raw)
+    assert package["owner_editorial"] == editorial and package["product_advisory"] == advisory
+    assert package["evidence_refs"] == [] and package["rights_status"] == "UNKNOWN"
+    assets = {}
+    for i, scene in enumerate(package["spec"]["scenes"]):
+        f = tmp_path / f"editorial-{i}.png"
+        f.write_bytes(png(i*30 + 20))
+        assets[scene["scene_id"]] = {"path": str(f), "asset_origin": "SYNTHETIC_FIXTURE"}
+    grants = tuple(replace(grant, route_id=route) for route in lane.ROUTES)
+    stored.write_bytes(other.to_bytes())
+    assert acceptance.inspect_a04_direct_readiness(owner, key)[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
+    stored.write_bytes(raw)
+    result = run(owner, key, assets, grants)
+    assert [r.status for r in result] == ["SUCCESS"]*3
+    location = lane._root(owner, key)
+    e01, a08 = location / "e01", location / "a08"
+    assert (e01 / "custody" / lane.bridge.PACKAGE).read_bytes() == package_raw
+    output = lane.assisted.inspect_a03_package(a08, source=e01, direct_owner=owner)
+    assert output["product_advisory"] == advisory and output["product_ref"] is None
+    assert {k: output[k] for k in editorial} == editorial
+    assert output["editorial_metadata_origin"] == "OWNER_DRAFT"
+    assert output["files"][lane.assisted.PRODUCT_ADVISORY] == bytes_digest(raw)
+    assert (a08 / lane.assisted.PRODUCT_ADVISORY).read_bytes() == raw
+    assert output["rights_status"] == "UNKNOWN" and output["factual_status"] == "UNVERIFIED"
+    assert output["publication_status"] == "NOT_ATTEMPTED" and output["inspection"]["publication_authority"] == "NONE"
+    assert (a08 / "caption.txt").read_bytes() == editorial["caption"].encode()
+    assert (a08 / "hashtags.txt").read_bytes() == "#minhhọa\n#thietke\n".encode()
+    before = rows(owner)
+    with monkeypatch.context() as guarded:
+        def forbidden(*a, **k): pytest.fail("direct replay invoked an effect")
+        guarded.setattr(lane.bridge, "run_package", forbidden)
+        guarded.setattr(lane.assisted, "export_a03_package", forbidden)
+        assert [r.event for r in run(owner, key, assets, grants)] == [r.event for r in result]
+    assert before == rows(owner)
+    # Portable local bytes do not become A13 commerce evidence.
+    release = build_affiliate_release_pack(**standard_bundle(distribution_package=a08))
+    assert release.state == "HOLD" and release.components["distribution_handoff"]["reason_codes"] == [
+        "A03_PREVIEW_NOT_AFFILIATE_RELEASE_ELIGIBLE", "A03_PREVIEW_PORTABLE_INTEGRITY_ONLY"]
+    assert not any(ref["kind"] == "A08_DISTRIBUTION_PACKAGE" for ref in release.evidence_refs)
+    advisory_file = a08 / lane.assisted.PRODUCT_ADVISORY
+    advisory_file.write_bytes(other.to_bytes())
+    with pytest.raises(lane.assisted.DistributionError): lane.assisted.inspect_a03_package(a08)
+    advisory_file.write_bytes(raw)
+    record_path = a08 / "package.json"
+    original = record_path.read_bytes()
+    altered = json.loads(original)
+    altered["product_ref"] = pack.subject["product_id"]
+    altered.pop("package_id"); altered.pop("package_sha256")
+    record_path.write_bytes(canonical_bytes(lane.assisted._record(altered)))
+    with pytest.raises(lane.assisted.DistributionError): lane.assisted.inspect_a03_package(a08)
+    record_path.write_bytes(original)
+    # Self-sealing changed draft text and its file hash cannot replace the
+    # exact frozen source package editorial metadata.
+    changed_record = json.loads(original)
+    caption_path = a08 / "caption.txt"
+    caption_original = caption_path.read_bytes()
+    caption_path.write_bytes(b"Changed draft")
+    changed_record["caption"] = "Changed draft"
+    changed_record["files"]["caption.txt"] = bytes_digest(caption_path.read_bytes())
+    changed_record.pop("package_id"); changed_record.pop("package_sha256")
+    record_path.write_bytes(canonical_bytes(lane.assisted._record(changed_record)))
+    with pytest.raises(lane.assisted.DistributionError): lane.assisted.inspect_a03_package(a08)
+    caption_path.write_bytes(caption_original)
+    record_path.write_bytes(original)
+    stored.unlink()
+    assert lane.assisted.inspect_a03_package(a08)["inspection"]["scope"] == "BYTE_INTEGRITY_ONLY"
+    with pytest.raises(lane.assisted.DistributionError):
+        lane.assisted.inspect_a03_package(a08, source=e01, direct_owner=owner)
+    stored.write_bytes(raw)
+    assert lane.assisted.inspect_a03_package(a08, source=e01, direct_owner=owner) == output
+
+
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_owner_editorial_without_product_advisory_preserves_optional_preview(tmp_path, monkeypatch, with_metadata):
+    from ai_commerce.production_orchestration.contracts import LocalAuthorization
+    from ai_commerce.production_orchestration.orchestrator import ProductionPipelineOrchestrator
+    from ai_commerce.creative.brain_aggregate import direct_a03_inputs
+    from ai_commerce.opportunity.bridge.cli import run_automation
+    from test_a03_brain_aggregate import make
+    source = "3"*40
+    grant = LocalAuthorization(journey_id="journey:editorial-only", cycle_id="direct", job_id="draft-fixture",
+                               source_sha=source, authorization_ref="synthetic-owner-approval")
+    owner = ProductionPipelineOrchestrator(state_dir=tmp_path / "prod", source_sha=source, local_authorization=grant)
+    effects = ("IMPORT_SIGNALS", "AI_RESEARCH", "CREATE_BRIEF")
+    req = dict(schema_version="A10ResearchRequest.v1", job_id=grant.job_id, source_sha=source,
+               objective="Synthetic freeform draft", market="VN", locale="vi-VN", as_of="2026-12-14T00:00:00Z",
+               lookback_days=30, topic=None, allowed_effects=list(effects))
+    pending = run_automation(req, base_dir=tmp_path / "a10", source_sha=source, state_dir=tmp_path / "a10",
+                             mode="brain-research", permissions=effects, production=owner, direct_research=True)
+    key = pending["research_request_sha256"]
+    draft = {"title": "Bản nháp", "caption": "Không có listing", "hashtags": []}
+    args = {"owner_editorial": draft} if with_metadata else {}
+    assert owner.select_direct_owner_assumption(key, product="generic-cable-clip", **args).status == "SUCCESS"
+    task = acceptance.register_a03_direct_task(owner, key)
+    assert "product_advisory" not in task["request"]["brief"]
+    body = make()
+    inputs = direct_a03_inputs(task)
+    body.update({k: inputs[k] for k in ("request_sha256", "reservation_id", "correlation_id")})
+    for item in body["r2"]["explore"]:
+        item["source_refs"] = []
+    body["r3"]["evidence_refs"] = []
+    body["r3"]["production_spec"]["attributions"] = []
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    assert accepted.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    store, _ = acceptance._direct_store(owner, key)
+    package = json.loads(store._path("brain-production-packages", accepted.package_sha256).read_bytes())
+    assert ("owner_editorial" in package) is with_metadata
+    assets = {}
+    for i, scene in enumerate(package["spec"]["scenes"]):
+        f = tmp_path / f"draft-{i}.png"
+        f.write_bytes(png(i*25 + 20))
+        assets[scene["scene_id"]] = {"path": str(f), "asset_origin": "SYNTHETIC_FIXTURE"}
+    grants = tuple(replace(grant, route_id=route) for route in lane.ROUTES)
+    assert [r.status for r in run(owner, key, assets, grants)] == ["SUCCESS"]*3
+    root = lane._root(owner, key)
+    output = lane.assisted.inspect_a03_package(root / "a08", source=root / "e01", direct_owner=owner)
+    assert output["product_ref"] is None and "product_advisory" not in output
+    assert lane.assisted.PRODUCT_ADVISORY not in output["files"]
+    expected = draft if with_metadata else {"title": lane.assisted.TITLE, "caption": lane.assisted.CAPTION, "hashtags": []}
+    assert {k: output[k] for k in expected} == expected
+    assert ("editorial_metadata_origin" in output) is with_metadata
+    assert output["publication_status"] == "NOT_ATTEMPTED"
