@@ -6,6 +6,7 @@ queue, or provider effect.
 """
 from __future__ import annotations
 
+from ai_commerce.core.provenance import canonical_bytes as artifact_bytes
 from ai_commerce.creative._validation import read_json
 from ai_commerce.creative.flow_plan import (
     MAX_PLAN_BYTES, PLAN_KIND, binding, build_plan, need, payload_digest, validate_plan,
@@ -13,8 +14,8 @@ from ai_commerce.creative.flow_plan import (
 from ai_commerce.creative.models import require_digest
 from ai_commerce.opportunity.signals.files import local_path, read_local
 
-from .a03_brain_acceptance import _direct_store, _resume_direct, _direct_write_read
-from .contracts import bytes_digest, canonical_bytes
+from .a03_brain_acceptance import _direct_store, _resume_direct, _direct_write_read, _direct_path
+from .contracts import bytes_digest
 
 FLOW_INPUT_READBACK_KIND = "brain-flow-input-readbacks"
 
@@ -115,18 +116,32 @@ def _read_flow_input_receipt(store, sha, expected):
     from ai_commerce.media.generation import GenerationJobRequest, _read_brain_sidecar
     require_digest(sha)
     checked = _read_brain_sidecar(store, FLOW_INPUT_READBACK_KIND, sha)
-    need(canonical_bytes(checked) == canonical_bytes(expected), "FLOW_INPUT_READBACK_MISMATCH")
+    need(artifact_bytes(checked) == artifact_bytes(expected), "FLOW_INPUT_READBACK_MISMATCH")
     for row in checked["resolved_shots"]:
         decision = row["decision"]
         prompt_sha = bytes_digest(decision["prompt"].encode("utf-8"))
         request = GenerationJobRequest.from_dict(row["generation_request"])
         need(request.to_dict() == row["generation_request"] and
              request.digest == row["generation_request_sha256"] and
-             bytes_digest(canonical_bytes(decision)) == row["decision_sha256"] == request.source_sha256 and
+             bytes_digest(artifact_bytes(decision)) == row["decision_sha256"] == request.source_sha256 and
              request.source_ref == "sha256:" + request.source_sha256 and
              request.prompt_sha256 == decision["resolved_prompt_sha256"] == prompt_sha,
              "FLOW_GENERATION_REQUEST_READBACK_MISMATCH")
     return checked
+
+
+def _persist_flow_input_receipt(store, receipt):
+    from ai_commerce.media.generation import _MAX_A03_RECORD_BYTES
+    # Internal sidecars use the incumbent artifact encoder, as with the
+    # original brain-turn observation. A valid plan can expand when receipt
+    # fields and typed requests are attached; the detached wire's 128 KiB
+    # bound is not the internal A03 artifact reader's 4 MiB bound.
+    raw = artifact_bytes(receipt)
+    need(len(raw) <= _MAX_A03_RECORD_BYTES, "FLOW_INPUT_ARTIFACT_TOO_LARGE")
+    sha = bytes_digest(raw)
+    _direct_path(store, FLOW_INPUT_READBACK_KIND, sha)
+    store._save(FLOW_INPUT_READBACK_KIND, sha, receipt)
+    return sha
 
 
 def commit_a04_flow_dry_run(owner, a10_request_sha256, *, plan_sha256, input_path, input_sha256):
@@ -139,7 +154,7 @@ def commit_a04_flow_dry_run(owner, a10_request_sha256, *, plan_sha256, input_pat
     """
     store, receipt = _resolve(owner, a10_request_sha256, plan_sha256=plan_sha256,
                               input_path=input_path, input_sha256=input_sha256)
-    sha = _direct_write_read(store, FLOW_INPUT_READBACK_KIND, receipt)
+    sha = _persist_flow_input_receipt(store, receipt)
     return sha, _read_flow_input_receipt(store, sha, receipt)
 
 

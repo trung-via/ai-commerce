@@ -392,3 +392,51 @@ def test_immutable_a04_request_readback_is_not_provider_submission(selected,tmp_
         pytest.fail("A04 readback attempted a write")
     monkeypatch.setattr(CreativeSidecarStore,"_save",no_write)
     assert read_a04_flow_dry_run(owner,key,readback_sha256=digest,**args) == checked
+
+def test_large_valid_plan_expands_to_bounded_internal_receipt(direct, tmp_path):
+    from ai_commerce.production_orchestration.a03_flow import (
+        FLOW_INPUT_READBACK_KIND, _persist_flow_input_receipt,
+        commit_a04_flow_dry_run, read_a04_flow_dry_run,
+    )
+    owner,key,store,_,_ = direct
+    task = incumbent.register_a03_direct_task(owner,key)
+    body = _body(task)
+    spec = body["r3"]["production_spec"]
+    from test_a03_upgrade_v11 import production_spec_payload
+    spec = production_spec_payload(silent=True).to_dict()
+    body["r3"]["production_spec"] = spec
+    spec["scenes"] = [spec["scenes"][0]]
+    spec["scenes"][0]["duration_seconds"] = 48
+    spec["script"] = [spec["script"][0]]
+    spec["transitions"] = []
+    for target in spec["media_targets"]:
+        target["scene_refs"] = ["s1"]
+    accepted = incumbent.accept_a03_direct_result(owner,key,**_transfer(tmp_path,body))
+    assert accepted.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    selected = owner,key,store,task,accepted,spec
+    data = candidate(spec)
+    shot = data["shot_program"][0]
+    # Synthetic size control: near the existing detached plan bound, not a
+    # prompting recommendation or real media request.
+    data["shot_program"] = [
+        {**shot, "shot_id":f"shot-{i}", "timeline_in_ms":i*4000,
+         "timeline_out_ms":(i+1)*4000, "trim_out_ms":4000,
+         "prompt":"Hold "} for i in range(12)
+    ]
+    padding = (125000 - len(canonical_bytes(data))) // 12
+    for shot in data["shot_program"]:
+        shot["prompt"] += "a"*padding
+    sha, plan = _commit(tmp_path,selected,data)
+    assert len(canonical_bytes(plan)) <= 131072
+    inputs = _inputs(tmp_path,selected,sha)
+    args = dict(plan_sha256=sha,input_path=inputs["path"],input_sha256=inputs["sha256"])
+    receipt = inspect_a04_flow_inputs(owner,key,**args)
+    assert len(canonical_bytes(receipt)) > 131072
+    digest, readback = commit_a04_flow_dry_run(owner,key,**args)
+    assert readback == receipt
+    assert sha256_bytes(store._path(FLOW_INPUT_READBACK_KIND,digest).read_bytes()) == digest
+    assert read_a04_flow_dry_run(owner,key,readback_sha256=digest,**args) == receipt
+    before = set((store.root / FLOW_INPUT_READBACK_KIND).iterdir())
+    with pytest.raises(ValueError,match="ARTIFACT_TOO_LARGE"):
+        _persist_flow_input_receipt(store,{"control":"x"*(4*1024*1024)})
+    assert set((store.root / FLOW_INPUT_READBACK_KIND).iterdir()) == before
