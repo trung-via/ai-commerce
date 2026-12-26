@@ -513,13 +513,42 @@ def _provider_video_inputs(parts, pins, path, digest, size, canvas, scene, packa
     _require(intent.get("source_provider_receipt_sha256") == pins["reference_receipt"]
              and type(intent.get("source_asset_id")) is str and bool(intent["source_asset_id"])
              and reference.get("schema") == "FlowSingleImageCapabilityReceipt.v1"
-             and reference.get("status") == "GENERATED_DOWNLOADED_VERIFIED"
              and reference.get("native_flow_observed") is True
              and reference.get("full_decode_verified") is True
              and reference.get("product_evidence") == "NOT_ESTABLISHED"
              and reference.get("asset_id") == intent["source_asset_id"]
              and reference.get("sha256") == _digest(intent.get("reference_sha256")),
              "FLOW_VIDEO_REFERENCE_MISMATCH")
+    # The output video remains provider-generated. Its first-frame source may
+    # instead be an existing, locally observed uploaded image. Never relabel
+    # that reference as a Flow-generated image or infer byte/pixel identity.
+    # Both distinct reference hashes must already be pinned in the intent;
+    # the receipt is local observed evidence, not a provider attestation.
+    reference_details = {}
+    if reference.get("status") == "UPLOADED_EXISTING_IMAGE_READBACK_VERIFIED":
+        native_pin = intent.get("reference_native_readback_sha256")
+        _require(reference.get("source_origin") == "INTEGRATED_IMAGEGEN_TARGETED_EDIT"
+                 and type(native_pin) is str and re.fullmatch(r"[0-9a-f]{64}", native_pin) is not None
+                 and native_pin == reference.get("native_readback_sha256")
+                 and native_pin != intent["reference_sha256"]
+                 and reference.get("pixel_identical") is False
+                 and reference.get("rights_status", "UNKNOWN") == "UNKNOWN"
+                 and reference.get("rights", "UNKNOWN") == "UNKNOWN",
+                 "FLOW_VIDEO_REFERENCE_MISMATCH")
+        reference_details = {
+            "reference_status": reference["status"],
+            "reference_origin": reference["source_origin"],
+            "reference_native_readback_sha256": native_pin,
+            "reference_pixel_identical": False,
+        }
+    else:
+        # Preserve historical generated-reference proof bytes. Upload-specific
+        # markers cannot be reclassified to take the old generated branch.
+        _require(reference.get("status") == "GENERATED_DOWNLOADED_VERIFIED"
+                 and reference.get("source_origin") != "INTEGRATED_IMAGEGEN_TARGETED_EDIT"
+                 and "reference_native_readback_sha256" not in intent
+                 and "native_readback_sha256" not in reference,
+                 "FLOW_VIDEO_REFERENCE_MISMATCH")
     t, q = receipt.get("technical"), receipt.get("q4")
     _require(receipt.get("schema") == "FlowSingleVideoCapabilityReceipt.v1-exploratory"
              and receipt.get("status") == "GENERATED_DOWNLOADED_VERIFIED"
@@ -581,7 +610,8 @@ def _provider_video_inputs(parts, pins, path, digest, size, canvas, scene, packa
     return {"proof_kind": VIDEO_PROOF_KIND, "provider": "google_flow", "model": receipt["observed_model"],
             "intent_sha256": pins["intent"], "receipt_sha256": pins["receipt"],
             "reference_receipt_sha256": pins["reference_receipt"], "reference_asset_id": intent["source_asset_id"],
-            "reference_sha256": intent["reference_sha256"], "asset_id": receipt["asset_id"],
+            "reference_sha256": intent["reference_sha256"], **reference_details,
+            "asset_id": receipt["asset_id"],
             "scene_id": scene["scene_id"], "package_sha256": package_sha256,
             "duration_seconds": seconds, "frame_count": scene["duration_frames"], "fps": canvas.fps,
             "watermark_visible": True, "product_evidence": "NOT_ESTABLISHED", "rights_status": "UNKNOWN",
