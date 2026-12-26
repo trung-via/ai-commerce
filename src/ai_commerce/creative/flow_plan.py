@@ -127,6 +127,8 @@ def _payload(candidate, package):
                  "FLOW_CROSS_SCENE_DEPENDENCY")
             if asset["origin"] == "EXTRACT_FRAME":
                 need(assets[dep]["role"] == "source_clip", "FLOW_FRAME_EXTRACTION_REQUIRES_CLIP")
+            elif assets[dep]["role"] == "source_clip":
+                need(False, "FLOW_SOURCE_CLIP_ONLY_FOR_FRAME_EXTRACTION")
 
     bounds, end = {}, 0
     for scene in spec["scenes"]:
@@ -134,8 +136,9 @@ def _payload(candidate, package):
         end += ms(scene["duration_seconds"])
         bounds[scene["scene_id"]] = (start, end)
     script = {s["segment_id"]: s for s in spec["script"]}
-    spoken = {seg for seg, s in script.items() if s["speech_mode"] == "SPOKEN"}
-    used, used_script, shot_ids, cursor = set(), set(), set(), 0
+    spoken_order = [seg for seg, s in script.items() if s["speech_mode"] == "SPOKEN"]
+    spoken = set(spoken_order)
+    used, used_script, shot_ids, cursor = set(), [], set(), 0
     for raw in rows(payload["shot_program"], "shot program"):
         shot = exact_fields(raw, {"shot_id", "source_scene_id", "purpose", "timeline_in_ms", "timeline_out_ms",
                                   "trim_in_ms", "trim_out_ms", "generate_duration_ms", "aspect",
@@ -182,21 +185,27 @@ def _payload(candidate, package):
              "FLOW_MODE_REFERENCE_MISMATCH")
         audio = shot["audio_intent"]
         need(audio in ("SILENCE", "AMBIENCE", "NATIVE_DIALOGUE", "POST_VOICEOVER"), "FLOW_AUDIO_INTENT")
-        refs = set(texts(shot["script_refs"], "shot script refs", required=False))
-        need(refs <= spoken and not refs & used_script and all(script[r]["scene_id"] == scene for r in refs),
+        refs = texts(shot["script_refs"], "shot script refs", required=False)
+        need(set(refs) <= spoken and all(script[r]["scene_id"] == scene for r in refs),
              "FLOW_SCRIPT_REFERENCE_MISMATCH")
-        used_script |= refs
+        need(refs == spoken_order[len(used_script):len(used_script) + len(refs)],
+             "FLOW_SCRIPT_SEQUENCE_MISMATCH")
+        used_script.extend(refs)
         if audio in ("NATIVE_DIALOGUE", "POST_VOICEOVER"):
             need(bool(refs), "FLOW_SPOKEN_SCRIPT_REQUIRED")
             if audio == "NATIVE_DIALOGUE":
                 # Formatting can vary by model; exact approved words cannot.
-                need(all(script[r]["spoken_text"] in shot["prompt"] for r in refs),
-                     "FLOW_NATIVE_DIALOGUE_SCRIPT_CHANGED")
+                at = 0
+                for ref in refs:
+                    words = script[ref]["spoken_text"]
+                    found = shot["prompt"].find(words, at)
+                    need(found >= 0, "FLOW_NATIVE_DIALOGUE_SCRIPT_CHANGED_OR_REORDERED")
+                    at = found + len(words)
         else:
             need(not refs, "FLOW_NO_SPEECH_HAS_SCRIPT")
         if spec["audio"]["mode"] == "SILENCE":
             need(audio == "SILENCE", "FLOW_PARENT_SILENCE_REQUIRED")
-    need(cursor == end and spoken == used_script, "FLOW_TIMELINE_OR_SCRIPT_INCOMPLETE")
+    need(cursor == end and spoken_order == used_script, "FLOW_TIMELINE_OR_SCRIPT_INCOMPLETE")
     _validate_graph(assets, used)
     post = exact_fields(payload["post_plan"], {"assembly_notes", "script_policy", "conditional_edits"})
     text(post["assembly_notes"], "assembly notes")
@@ -248,7 +257,7 @@ def validate_plan(record, *, parent_binding, package):
     rebuilt = build_plan({key: value[key] for key in _PAYLOAD}, parent_binding=parent_binding,
                          package=package, revision=value["plan_revision"],
                          parent_plan_sha256=value["parent_plan_sha256"])
-    need(rebuilt == value, "FLOW_PLAN_PARENT_MISMATCH")
+    need(canonical_bytes(rebuilt) == canonical_bytes(value), "FLOW_PLAN_PARENT_MISMATCH")
     return value
 
 

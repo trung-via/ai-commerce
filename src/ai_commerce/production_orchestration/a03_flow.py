@@ -14,7 +14,9 @@ from ai_commerce.creative.models import require_digest
 from ai_commerce.opportunity.signals.files import local_path, read_local
 
 from .a03_brain_acceptance import _direct_store, _resume_direct, _direct_write_read
-from .contracts import bytes_digest
+from .contracts import bytes_digest, canonical_bytes
+
+FLOW_INPUT_READBACK_KIND = "brain-flow-input-readbacks"
 
 
 def _parent(owner, key):
@@ -90,12 +92,60 @@ def read_a03_flow_plan(owner, a10_request_sha256, *, plan_sha256):
     return _verified_plan(store, plan_sha256, parent_binding, package)
 
 
-def inspect_a04_flow_inputs(owner, a10_request_sha256, *, plan_sha256,
-                            input_path, input_sha256):
-    """Existing A03 owner transfer into A04's explicit fixture-only resolver."""
+def _resolve(owner, a10_request_sha256, *, plan_sha256, input_path, input_sha256):
+    """Reopen exact parent and companion for both read-only and commit paths."""
     from ai_commerce.media.flow_inputs import resolve_flow_dry_run
     store, task, parent_binding, package = _parent(owner, a10_request_sha256)
     plan = _verified_plan(store, plan_sha256, parent_binding, package)
-    return resolve_flow_dry_run(plan=plan, plan_sha256=plan_sha256,
-                               authorization_ref=task["authorization_ref"],
-                               input_path=input_path, input_sha256=input_sha256, parent_package=package)
+    receipt = resolve_flow_dry_run(plan=plan, plan_sha256=plan_sha256,
+                                   authorization_ref=task["authorization_ref"],
+                                   input_path=input_path, input_sha256=input_sha256, parent_package=package)
+    return store, receipt
+
+
+def inspect_a04_flow_inputs(owner, a10_request_sha256, *, plan_sha256, input_path, input_sha256):
+    """Read-only fixture validation, no write, provider or PULSE invocation."""
+    _, receipt = _resolve(owner, a10_request_sha256, plan_sha256=plan_sha256,
+                          input_path=input_path, input_sha256=input_sha256)
+    return receipt
+
+
+def _read_flow_input_receipt(store, sha, expected):
+    """Existing V2 request parser reopens each exact resolved instruction."""
+    from ai_commerce.media.generation import GenerationJobRequest, _read_brain_sidecar
+    require_digest(sha)
+    checked = _read_brain_sidecar(store, FLOW_INPUT_READBACK_KIND, sha)
+    need(canonical_bytes(checked) == canonical_bytes(expected), "FLOW_INPUT_READBACK_MISMATCH")
+    for row in checked["resolved_shots"]:
+        decision = row["decision"]
+        prompt_sha = bytes_digest(decision["prompt"].encode("utf-8"))
+        request = GenerationJobRequest.from_dict(row["generation_request"])
+        need(request.to_dict() == row["generation_request"] and
+             request.digest == row["generation_request_sha256"] and
+             bytes_digest(canonical_bytes(decision)) == row["decision_sha256"] == request.source_sha256 and
+             request.source_ref == "sha256:" + request.source_sha256 and
+             request.prompt_sha256 == decision["resolved_prompt_sha256"] == prompt_sha,
+             "FLOW_GENERATION_REQUEST_READBACK_MISMATCH")
+    return checked
+
+
+def commit_a04_flow_dry_run(owner, a10_request_sha256, *, plan_sha256, input_path, input_sha256):
+    """Persist the resolved fixture-only handoff, not an effect or job journal.
+
+    GenerationJobRunner.submit necessarily calls an adapter and occupies a
+    submit marker. The incumbent V1 dry-run cannot carry V2 prompt bytes.
+    Neither is a valid dry-run Flow effect. Store only the exact A04 readback
+    containing the V2 requests and reopen through the existing V2 parser.
+    """
+    store, receipt = _resolve(owner, a10_request_sha256, plan_sha256=plan_sha256,
+                              input_path=input_path, input_sha256=input_sha256)
+    sha = _direct_write_read(store, FLOW_INPUT_READBACK_KIND, receipt)
+    return sha, _read_flow_input_receipt(store, sha, receipt)
+
+
+def read_a04_flow_dry_run(owner, a10_request_sha256, *, plan_sha256, input_path, input_sha256,
+                          readback_sha256):
+    """Read exact persisted handoff against freshly verified source and inputs."""
+    store, receipt = _resolve(owner, a10_request_sha256, plan_sha256=plan_sha256,
+                              input_path=input_path, input_sha256=input_sha256)
+    return _read_flow_input_receipt(store, readback_sha256, receipt)

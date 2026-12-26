@@ -302,3 +302,93 @@ def test_generated_keyframe_dependency_and_fixture_rights_do_not_grant_native(se
     rows[-1]["rights_evidence"] = _write(tmp_path / "keyframe-rights.json", evidence)
     with pytest.raises(ValueError, match="ASSET_LOCAL_AUTHORIZATION_MISMATCH"):
         _resolve(selected, sha, _inputs(tmp_path, selected, sha, mode="FIRST_FRAME", max_refs=1, rows=rows))
+
+def test_original_script_order_same_scene_not_set_equality(direct, tmp_path):
+    owner, key, store, _, _ = direct
+    task = incumbent.register_a03_direct_task(owner, key)
+    body = _body(task)
+    spec = body["r3"]["production_spec"]
+    spec["script"][-1]["spoken_text"] = "First words."
+    spec["script"].append({**spec["script"][-1], "segment_id": "second", "spoken_text": "Second words."})
+    accepted = incumbent.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    assert accepted.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
+    selected = owner, key, store, task, accepted, spec
+    data = candidate(spec)
+    shot = data["shot_program"][1]
+    assert shot["script_refs"] == ["seg2", "second"]
+    shot["script_refs"] = ["second", "seg2"]
+    with pytest.raises(ValueError, match="SCRIPT_SEQUENCE_MISMATCH"):
+        _commit(tmp_path, selected, data)
+    shot["script_refs"] = ["seg2", "second"]
+    _commit(tmp_path, selected, data)
+    shot.update(audio_intent="NATIVE_DIALOGUE", prompt="Second words. First words.")
+    with pytest.raises(ValueError, match="SCRIPT_CHANGED_OR_REORDERED"):
+        _commit(tmp_path, selected, data)
+    data["shot_program"][0]["audio_intent"] = "AMBIENCE"
+    shot["prompt"] = "First words. A pause, then Second words."
+    sha, _ = _commit(tmp_path, selected, data)
+    ready = _resolve(selected, sha, _inputs(tmp_path, selected, sha, edits={"effective_audio": "AUDIO_ENABLED"}))
+    assert [s["spoken_text"] for s in ready["resolved_shots"][1]["decision"]["script_segments"]] == [
+        "First words.", "Second words."]
+
+
+def test_source_clip_never_ready_as_image_dependency(selected, tmp_path):
+    data = candidate(selected[-1])
+    shot = data["shot_program"][0]
+    scene = shot["source_scene_id"]
+    source = _asset(scene, "source_clip", "clip")
+    frame = _asset(scene, "first_frame", "frame")
+    source.update(origin="GENERATE_IMAGE", image_prompt="Not actually a clip")
+    frame.update(origin="GENERATE_IMAGE", image_prompt="Keyframe", depends_on=["clip"])
+    data["reference_plan"] = [source, frame]
+    shot.update(mode="FIRST_FRAME", reference_bindings=[{"asset_id":"frame","role":"first_frame"}])
+    with pytest.raises(ValueError, match="SOURCE_CLIP_MUST_EXIST"):
+        _commit(tmp_path, selected, data)
+    source.update(origin="EXISTING_ASSET", image_prompt=None)
+    with pytest.raises(ValueError, match="SOURCE_CLIP_ONLY_FOR_FRAME_EXTRACTION"):
+        _commit(tmp_path, selected, data)
+    frame.update(origin="EXTRACT_FRAME", image_prompt=None)
+    sha, _ = _commit(tmp_path, selected, data)
+    with pytest.raises(ValueError, match="FRAME_EXTRACTION_LINEAGE_NOT_VERIFIED"):
+        _resolve(selected, sha, _inputs(tmp_path, selected, sha, mode="FIRST_FRAME", max_refs=1))
+
+def test_immutable_a04_request_readback_is_not_provider_submission(selected,tmp_path,monkeypatch):
+    from ai_commerce.production_orchestration.a03_flow import (
+        FLOW_INPUT_READBACK_KIND, commit_a04_flow_dry_run, read_a04_flow_dry_run,
+    )
+    from ai_commerce.media.generation import GenerationJobRequest
+    from ai_commerce.media.fake_generation import FakeAsyncMediaProvider
+    from ai_commerce.media.base import MediaValidationError
+    from ai_commerce.operations.generation import GenerationJobRunner
+    owner,key,store,_,_,spec = selected
+    sha,_ = _commit(tmp_path, selected, candidate(spec))
+    inputs = _inputs(tmp_path, selected, sha)
+    args = dict(plan_sha256=sha,input_path=inputs["path"],input_sha256=inputs["sha256"])
+    expected = inspect_a04_flow_inputs(owner,key,**args)
+    assert not (store.root / FLOW_INPUT_READBACK_KIND).exists()
+    digest,checked = commit_a04_flow_dry_run(owner,key,**args)
+    assert checked == expected
+    assert checked["handoff_status"] == "LOCAL_TYPED_REQUEST_READBACK_ONLY"
+    assert checked["pulse_execution"] == "NOT_ATTEMPTED"
+    assert sha256_bytes(store._path(FLOW_INPUT_READBACK_KIND,digest).read_bytes()) == digest
+    assert commit_a04_flow_dry_run(owner,key,**args) == (digest,checked)
+    assert read_a04_flow_dry_run(owner,key,readback_sha256=digest,**args) == checked
+    request = GenerationJobRequest.from_dict(checked["resolved_shots"][0]["generation_request"])
+    fixture = FakeAsyncMediaProvider(tmp_path / "not-opened.png")
+    class MustNotTouchRegistry:
+        def __getattr__(self,name):
+            pytest.fail("Rejected fixture request reached job journal")
+    runner = GenerationJobRunner(MustNotTouchRegistry(), fixture)
+    with pytest.raises(MediaValidationError, match="Provider/model identity"):
+        runner.submit(request,job_id="flow-dryrun-not-submittable")
+    assert fixture.submit_calls == 0
+    forged = deepcopy(checked)
+    forged["resolved_shots"][0]["generation_request"]["prompt_sha256"] = "0"*64
+    wrong = sha256_bytes(canonical_bytes(forged))
+    store._save(FLOW_INPUT_READBACK_KIND,wrong,forged)
+    with pytest.raises(ValueError, match="INPUT_READBACK_MISMATCH"):
+        read_a04_flow_dry_run(owner,key,readback_sha256=wrong,**args)
+    def no_write(*args,**kwargs):
+        pytest.fail("A04 readback attempted a write")
+    monkeypatch.setattr(CreativeSidecarStore,"_save",no_write)
+    assert read_a04_flow_dry_run(owner,key,readback_sha256=digest,**args) == checked

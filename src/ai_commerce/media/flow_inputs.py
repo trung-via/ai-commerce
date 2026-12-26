@@ -61,7 +61,8 @@ def resolve_flow_dry_run(*, plan, plan_sha256, authorization_ref,
     expected_assets = {item["asset_id"]: item for item in plan["reference_plan"]}
     # Planned extraction must later prove an actual approved parent clip/frame
     # lineage. This pure image-fixture resolver does not establish that proof.
-    need(not any(a["origin"] == "EXTRACT_FRAME" for a in expected_assets.values()),
+    need(not any(a["origin"] == "EXTRACT_FRAME" or a["role"] == "source_clip"
+                 for a in expected_assets.values()),
          "FLOW_FRAME_EXTRACTION_LINEAGE_NOT_VERIFIED")
     for raw in rows(body["assets"], "asset input files", required=False):
         item = exact_fields(raw, {"asset_id", "path", "sha256", "mime_type", "rights_evidence"})
@@ -128,6 +129,7 @@ def resolve_flow_dry_run(*, plan, plan_sha256, authorization_ref,
     return {"schema_version": "A04FlowInputReadback.v1", "status": "INPUT_READY",
             "scope": body["scope"], "plan_sha256": plan_sha256, "input_sha256": input_sha256,
             "native_capability": "UNVERIFIED", "provider_submission": "NOT_ATTEMPTED",
+            "handoff_status": "LOCAL_TYPED_REQUEST_READBACK_ONLY", "pulse_execution": "NOT_ATTEMPTED",
             "rights_status": "UNKNOWN", "media_status": "NOT_GENERATED", "resolved_shots": resolved,
             "conditional_edits": "NOT_RESOLVED", "asset_readbacks": [assets[k] for k in sorted(assets)],
             "a04_invoked": False}
