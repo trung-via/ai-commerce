@@ -767,6 +767,8 @@ def video_provider_fixture(root, package, reference):
               "prompt": prompt, "prompt_sha256": sha256_bytes(prompt.encode()),
               "source_provider_receipt_sha256": sha256_bytes(ref_path.read_bytes()),
               "source_asset_id": ref["asset_id"], "reference_sha256": ref["sha256"]}
+    if ref.get("status") == "UPLOADED_EXISTING_IMAGE_READBACK_VERIFIED":
+        intent["reference_native_readback_sha256"] = ref["native_readback_sha256"]
     receipt = {"schema": "FlowSingleVideoCapabilityReceipt.v1-exploratory",
                "status": "GENERATED_DOWNLOADED_VERIFIED", "intent_sha256": sha256_bytes(canonical_bytes(intent)),
                "provider": "google_flow", "native_ui_observed": True,
@@ -812,6 +814,8 @@ def test_provider_video_exact_scene_and_manual_disclosure(tmp_path):
     assert proof["scene_id"] == "s2" and proof["frame_count"] == 12
     assert proof["proof_kind"] == "FLOW_VIDEO_UI_OBSERVED_V1"
     assert proof["provider_attested"] is False and proof["source_audio"] == "OMITTED"
+    assert not {"reference_status", "reference_origin", "reference_native_readback_sha256",
+                "reference_pixel_identical"} & set(proof)
     export = tmp_path / "a08"
     bundle = export_a03_package(out, export, channel="tiktok")
     assert bundle == inspect_a03_package(export, source=out)
@@ -896,6 +900,131 @@ def test_provider_video_rejects_mismatched_proof_before_import(tmp_path, monkeyp
     monkeypatch.setattr(LocalMediaRunner, "import_file", lambda *_a, **_kw: pytest.fail("invalid video imported"))
     out = tmp_path / "rejected"
     with pytest.raises(E01Error):
+        run_package(package, assets, out, owner_receipt=owner, width=54, height=96, fps=2,
+                    silence=False, allow_motion=True)
+    assert not out.exists()
+
+
+def uploaded_reference_fixture(root):
+    """Two actually encoded fixture files, not observed provider effects."""
+    from PIL import Image
+    original = root / "uploaded-original.png"
+    native = root / "uploaded-native-readback.jpg"
+    image = Image.new("RGB", (18, 32), (100, 50, 20))
+    image.save(original)
+    # Distinct JPEG bytes and pixel values intentionally not equal to original.
+    # No simulated provider invocation; receipts below are local test inputs.
+    Image.new("RGB", (18, 32), (101, 50, 20)).save(native, quality=90)
+    reference = {
+        "schema": "FlowSingleImageCapabilityReceipt.v1",
+        "status": "UPLOADED_EXISTING_IMAGE_READBACK_VERIFIED",
+        "source_origin": "INTEGRATED_IMAGEGEN_TARGETED_EDIT",
+        "asset_id": "uploaded-fixture-id",
+        "sha256": sha256_bytes(original.read_bytes()),
+        "native_readback_sha256": sha256_bytes(native.read_bytes()),
+        "native_flow_observed": True,
+        "full_decode_verified": True,
+        "pixel_identical": False,
+        "product_evidence": "NOT_ESTABLISHED",
+        "source_record_sha256": "a"*64,
+    }
+    receipt_path = root / "uploaded-reference-receipt.json"
+    receipt_path.write_bytes(canonical_bytes(reference))
+    return {"path": str(original), "provider_proof": {
+        "receipt_path": str(receipt_path), "receipt_sha256": sha256_bytes(receipt_path.read_bytes())}}
+
+
+def test_provider_video_uploaded_reference_exact_pins_export_and_readback(tmp_path):
+    from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
+    package, owner, _ = make_owner(tmp_path)
+    reference = uploaded_reference_fixture(tmp_path)
+    saved_reference = json.loads(Path(reference["provider_proof"]["receipt_path"]).read_bytes())
+    assets = stills(tmp_path)
+    assets["s2"] = video_provider_fixture(tmp_path, package, reference)
+    out = tmp_path / "uploaded-reference-video"
+    result = run_package(package, assets, out, owner_receipt=owner, width=54, height=96, fps=2,
+                         silence=False, allow_motion=True)
+    assert verify_package(out) == result
+    assert result["schema_version"] == "E01PackageManifest.v2"
+    assert result["generation_performed"] is result["native_witness_reverified"] is False
+    assert result["rights_status"] == "UNKNOWN" and result["publication_status"] == "NOT_ATTEMPTED"
+    proof = result["assets"][1]["provider_proof"]
+    assert proof["reference_status"] == "UPLOADED_EXISTING_IMAGE_READBACK_VERIFIED"
+    assert proof["reference_origin"] == "INTEGRATED_IMAGEGEN_TARGETED_EDIT"
+    assert proof["reference_sha256"] == saved_reference["sha256"]
+    assert proof["reference_native_readback_sha256"] == saved_reference["native_readback_sha256"]
+    assert proof["reference_sha256"] != proof["reference_native_readback_sha256"]
+    assert proof["reference_asset_id"] == saved_reference["asset_id"]
+    assert proof["reference_pixel_identical"] is False
+    assert proof["provider_attested"] is False and proof["product_evidence"] == "NOT_ESTABLISHED"
+    assert proof["rights_status"] == "UNKNOWN" and proof["source_audio"] == "OMITTED"
+    export = tmp_path / "a08-uploaded-reference"
+    bundle = export_a03_package(out, export, channel="tiktok")
+    assert bundle == inspect_a03_package(export, source=out)
+    assert bundle["publication_status"] == "NOT_ATTEMPTED"
+    assert bundle["disclosure"]["publication_authority"] == "NONE"
+    assert bundle["disclosure"]["scenes"][0]["provider_attested"] is False
+    assert "not provider attestation" in (export / "publish-instructions.md").read_text()
+    # Reopen the exact saved source proof and reject any later mutation.
+    ref = out / "custody/e01/provider-proof" / proof["receipt_sha256"] / "reference_receipt.json"
+    raw = ref.read_bytes()
+    ref.write_bytes(raw + b" ")
+    with pytest.raises(E01Error, match="FLOW_PROVIDER_PIN_MISMATCH"):
+        verify_package(out)
+    ref.write_bytes(raw)
+    assert verify_package(out) == result
+
+
+@pytest.mark.parametrize("problem", [
+    "missing-intent-readback", "missing-reference-readback", "changed-readback",
+    "invalid-readback", "same-original-and-native", "wrong-origin", "status-relabel",
+    "wrong-reference-original", "wrong-reference-asset-id", "wrong-video-source-id",
+    "pixel-identical", "native-unobserved", "decode-unverified", "rights-claimed",
+])
+def test_uploaded_reference_video_rejects_inconsistent_pinned_proof(tmp_path, monkeypatch, problem):
+    from ai_commerce.operations import LocalMediaRunner
+    package, owner, _ = make_owner(tmp_path)
+    reference = uploaded_reference_fixture(tmp_path)
+    assets = stills(tmp_path)
+    row = video_provider_fixture(tmp_path, package, reference)
+    assets["s2"] = row
+    proof = row["provider_proof"]
+
+    def change(kind, edit):
+        path = Path(proof[f"{kind}_path"])
+        value = json.loads(path.read_bytes())
+        edit(value)
+        path.write_bytes(canonical_bytes(value))
+        proof[f"{kind}_sha256"] = sha256_bytes(path.read_bytes())
+        if kind == "reference_receipt":
+            change("intent", lambda d: d.update(source_provider_receipt_sha256=proof["reference_receipt_sha256"]))
+        elif kind == "intent":
+            change("receipt", lambda d: d.update(intent_sha256=proof["intent_sha256"]))
+
+    actions = {
+        "missing-intent-readback": lambda: change("intent", lambda d: d.pop("reference_native_readback_sha256")),
+        "missing-reference-readback": lambda: change("reference_receipt", lambda d: d.pop("native_readback_sha256")),
+        "changed-readback": lambda: change("reference_receipt", lambda d: d.update(native_readback_sha256="b"*64)),
+        "invalid-readback": lambda: (change("intent", lambda d: d.update(reference_native_readback_sha256="bad")),
+                                    change("reference_receipt", lambda d: d.update(native_readback_sha256="bad"))),
+        "same-original-and-native": lambda: (
+            change("intent", lambda d: d.update(reference_native_readback_sha256=d["reference_sha256"])),
+            change("reference_receipt", lambda d: d.update(native_readback_sha256=d["sha256"]))),
+        "wrong-origin": lambda: change("reference_receipt", lambda d: d.update(source_origin="FLOW_GENERATED")),
+        "status-relabel": lambda: change("reference_receipt", lambda d: d.update(status="GENERATED_DOWNLOADED_VERIFIED")),
+        "wrong-reference-original": lambda: change("reference_receipt", lambda d: d.update(sha256="b"*64)),
+        "wrong-reference-asset-id": lambda: change("reference_receipt", lambda d: d.update(asset_id="another-reference")),
+        "wrong-video-source-id": lambda: change("receipt", lambda d: d.update(source_asset_id="another-reference")),
+        "pixel-identical": lambda: change("reference_receipt", lambda d: d.update(pixel_identical=True)),
+        "native-unobserved": lambda: change("reference_receipt", lambda d: d.update(native_flow_observed=False)),
+        "decode-unverified": lambda: change("reference_receipt", lambda d: d.update(full_decode_verified=False)),
+        "rights-claimed": lambda: change("reference_receipt", lambda d: d.update(rights_status="GRANTED")),
+    }
+    actions[problem]()
+    monkeypatch.setattr(LocalMediaRunner, "import_file", lambda *_a, **_kw: pytest.fail("invalid video imported"))
+    out = tmp_path / "rejected-upload-reference"
+    with pytest.raises(E01Error, match="FLOW_VIDEO_RECEIPT_INVALID" if problem == "wrong-video-source-id" else
+                       "FLOW_VIDEO_REFERENCE_MISMATCH"):
         run_package(package, assets, out, owner_receipt=owner, width=54, height=96, fps=2,
                     silence=False, allow_motion=True)
     assert not out.exists()
