@@ -1,0 +1,17 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "flow-production-plan",
+  "sources": [
+    "src/ai_commerce/creative/flow_plan.py",
+    "src/ai_commerce/production_orchestration/a03_flow.py",
+    "src/ai_commerce/media/flow_inputs.py"
+  ],
+  "tests": [
+    "tests/test_a03_flow_plan.py"
+  ],
+  "acs": [
+    "CREATIVE.A03.flow-plan-local-dry-run"
+  ],
+  "consumers": [],
+  "contracts": []
+}
