@@ -460,6 +460,36 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
     assert [r.event for r in fresh(review)] == [r.event for r in result]
     assert events == ["critique", *assets]
 
+    # Review the original build only. Frame 9 at 2 fps starts the second scene.
+    from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, direct_scene_at_frame
+
+    root = lane._root(owner, key) / "e01"
+    manifest = json.loads((root / "custody" / lane.bridge.MANIFEST).read_bytes())
+    readiness = acceptance.inspect_a04_direct_readiness(owner, key)[2]
+    args = dict(original=(tmp_path / "creative-transfer.json").read_bytes(),
+                readiness=readiness, manifest=manifest,
+                video_sha256=sha256_bytes((root / "video.mp4").read_bytes()))
+    for index, expected, offset in ((0, "s1", 0), (8, "s1", 8), (9, "s2", 0), (20, "s2", 11)):
+        shot, local_frame, lines, checks = direct_scene_at_frame(**args, frame_index=index)
+        assert (shot.scene_id, local_frame) == (expected, offset)
+        assert lines and all(line.scene_id == expected for line in lines)
+        if expected == "s1":
+            assert checks and all(q.target == "scene:s1" and q.verification_status == "UNVERIFIED"
+                                  for q in checks)
+    for change in ({"original": args["original"] + b" "}, {"video_sha256": "0" * 64},
+                   {"frame_index": -1}, {"frame_index": True}, {"frame_index": 21}):
+        with pytest.raises(CreativeValidationError):
+            direct_scene_at_frame(**{**args, "frame_index": 0, **change})
+    for change in ({"start_frame": 10}, {"duration_frames": 11}, {"script_segments": []}):
+        altered = json.loads(json.dumps(manifest))
+        altered["scene_timeline"][1].update(change)
+        del altered["record_sha256"]
+        altered["record_sha256"] = sha256_bytes(canonical_bytes(altered))
+        with pytest.raises(CreativeValidationError, match="review scene mismatch"):
+            direct_scene_at_frame(**{**args, "manifest": altered}, frame_index=0)
+    assert events == ["critique", *assets]
+
 
 def test_script_first_invalid_settings_do_not_create_scenes(direct, tmp_path):
     owner, key, assets, grants = prepare(direct, tmp_path)
