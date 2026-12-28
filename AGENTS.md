@@ -1,0 +1,11 @@
+# AI Commerce production work
+
+For Mark D and other operators making a new video, including offline editorial work:
+
+1. Before creating footage or cutting a preview, identify the audience question, evidence and intended visible answer. Use the selected research result or label an allowed editorial assumption. Compare plausible treatments and retain the selection reason in the existing creative work. If the brief has a reference, identify the concrete technique to match.
+2. Commit and reopen the selected A03 R2/R3 script, ordered scenes, dialogue or silence, and camera/action/result. Verify the same A04 direct readiness. Show the selected script and key creative decisions in the work update before building. No human approval pause. For Flow intent use the existing R3-F and authorized provider route separately. Fixture readiness never authorizes generation.
+3. For fresh direct offline work use ai_commerce.e2e.a03_package_bridge.run_script_first. Supply the exact package digest, direct owner and A10 key, critique(spec) returning scene_id to specific directing note or None to revise, and build_scene(scene, script_segments, note, directory) returning a normal local asset row with a file written in that directory. Pass allow_motion=True for MP4. Use only offline builders. Reconcile an existing work directory before continuing. Reuse source references honestly. Never copy or split an existing cut to claim fresh work.
+4. For an existing video, run_package is preview/import only. Label retrospective reconstructions as such. They cannot count as a new script-led production. No new media if the needed capability is missing. Offer the script or labeled illustration within scope.
+5. Inspect actual output against scene intent, audio and reference. Record timecoded gaps, repair affected scenes and compare again before creative acceptance. A verified export alone leaves creative review pending. Report separately what was planned, rendered, observed and unresolved. Preserve publication and provider limits.
+
+MX Master regression example — a thumb-wheel demonstration must visibly connect thumb movement to horizontal column movement. A moving grid over a still photo is an illustration only. Reject that treatment during critique for a physical demo. Do not impose a fixed hook length or universal motion requirement.
