@@ -426,3 +426,36 @@ def test_owner_editorial_without_product_advisory_preserves_optional_preview(tmp
     assert {k: output[k] for k in expected} == expected
     assert ("editorial_metadata_origin" in output) is with_metadata
     assert output["publication_status"] == "NOT_ATTEMPTED"
+
+
+def test_script_first_direct_order_and_resume(direct, tmp_path):
+    owner, key, assets, grants = prepare(direct, tmp_path)
+    imported = {k: dict(v, asset_origin="LOCAL_IMPORTED_PREVIEW") for k, v in assets.items()}
+    with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_FIRST_REQUIRED"):
+        run(owner, key, imported, grants)
+    events = []
+
+    def review(spec):
+        events.append("critique")
+        return {s.scene_id: "Show thumb contact and matching horizontal scroll" for s in spec.scenes}
+
+    def build(scene, lines, note, folder):
+        assert events[0] == "critique" and "contact" in note
+        assert all(line.scene_id == scene.scene_id for line in lines)
+        events.append(scene.scene_id)
+        target = folder / "scene.png"
+        target.write_bytes(png(30 * len(events)))
+        return {"path": str(target), "asset_origin": "SYNTHETIC_FIXTURE"}
+
+    def fresh(critique):
+        return lane.run_direct_local_lifecycle(owner, key, grants=grants, width=64, height=96,
+                                               fps=2, critique=critique, build_scene=build)
+
+    with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+        fresh(lambda spec: {})
+    assert events == []
+    result = fresh(review)
+    assert [r.status for r in result] == ["SUCCESS"] * 3
+    assert events == ["critique", *assets]
+    assert [r.event for r in fresh(review)] == [r.event for r in result]
+    assert events == ["critique", *assets]
