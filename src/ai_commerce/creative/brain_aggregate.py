@@ -327,3 +327,64 @@ class SceneStudy:
             return critique(spec)
 
         return review
+
+
+def direct_scene_at_frame(*, original, readiness, manifest, video_sha256, frame_index):
+    """Locate a decoded frame in an existing direct handoff for editorial review.
+
+    Supply the original response bytes, owner-verified A04 readiness, the stored
+    E01 manifest and the digest measured on the reviewed video. This checks
+    correspondence only. It never authenticates a bundle, decodes, grades or writes.
+    """
+    from fractions import Fraction
+
+    require_digest(video_sha256)
+    _need(type(frame_index) is int and frame_index >= 0, "invalid review frame")
+    _need(type(original) is bytes and 0 < len(original) <= MAX_RESPONSE_BYTES
+          and type(readiness) is dict and type(manifest) is dict, "invalid review inputs")
+    _need(readiness.get("schema_version") == "A04DirectReadinessReceipt.v1"
+          and readiness.get("status") == "SOURCE_HANDOFF_VERIFIED"
+          and readiness.get("response_sha256") == sha256_bytes(original)
+          and readiness.get("receipt_id") == "a04directreadiness-" + _hash(
+              {k: v for k, v in readiness.items() if k != "receipt_id"}), "review response mismatch")
+    _need(manifest.get("schema_version") in ("E01PackageManifest.v1", "E01PackageManifest.v2")
+          and manifest.get("state") == "DELIVERED"
+          and manifest.get("record_sha256") == _hash({k: v for k, v in manifest.items() if k != "record_sha256"})
+          and manifest.get("output_sha256") == video_sha256
+          and manifest.get("direct_readiness_sha256") == _hash(readiness)
+          and manifest.get("package_sha256") == readiness.get("package_sha256")
+          and manifest.get("request_sha256") == readiness.get("request_sha256")
+          and manifest.get("direct_a10_request_sha256") == readiness.get("a10_request_sha256"),
+          "review output mismatch")
+    for field in ("request_sha256", "package_sha256", "a10_request_sha256", "direct_binding_sha256"):
+        require_digest(readiness.get(field))
+    body = read_json(original.decode("utf-8"))
+    _need(type(body) is dict and body.get("schema_version") == SCHEMA_VERSION
+          and body.get("outcome") == "SELECTED" and type(body.get("r3")) is dict
+          and body.get("reservation_id") == readiness.get("direct_binding_sha256")
+          and body.get("request_sha256") == readiness.get("request_sha256")
+          and _hash(body.get("r2")) == readiness.get("logical_r2_sha256")
+          and _hash(body["r3"]) == readiness.get("logical_r3_sha256"), "review plan mismatch")
+    spec = ProductionPackageSpec.from_dict(body["r3"].get("production_spec"))
+    video, timeline = manifest.get("video_verification"), manifest.get("scene_timeline")
+    _need(type(video) is dict and type(video.get("fps")) is int and video["fps"] > 0
+          and type(video.get("frame_count")) is int and type(timeline) is list
+          and len(timeline) == len(spec.scenes), "invalid review timeline")
+    start, found = 0, None
+    for scene, row in zip(spec.scenes, timeline):
+        lines = tuple(s for s in spec.script if s.scene_id == scene.scene_id)
+        _need(type(row) is dict and row.get("scene_id") == scene.scene_id
+              and type(row.get("order")) is int and row["order"] == scene.order
+              and type(row.get("start_frame")) is int and row["start_frame"] == start
+              and type(row.get("duration_frames")) is int and row["duration_frames"] > 0
+              and type(row.get("duration_seconds")) in (int, float)
+              and row["duration_seconds"] == scene.duration_seconds
+              and row["duration_frames"] == Fraction(str(scene.duration_seconds)) * video["fps"]
+              and row.get("script_segments") == [s.to_dict() for s in lines], "review scene mismatch")
+        end = start + row["duration_frames"]
+        if start <= frame_index < end:
+            checks = tuple(q for q in spec.qa_expectations if q.target == f"scene:{scene.scene_id}")
+            found = scene, frame_index - start, lines, checks
+        start = end
+    _need(found is not None and start == video["frame_count"], "review frame outside timeline")
+    return found
