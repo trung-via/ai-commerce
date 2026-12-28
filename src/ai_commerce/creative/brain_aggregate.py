@@ -303,16 +303,23 @@ class SceneStudy:
             _need(scene_id in scenes, "study scene missing")
             return scenes[scene_id], [s for s in spec.script if s.scene_id == scene_id]
 
-        a, lines = shot(before)
-        b, revised = shot(after)
-        _need((a.state_s0, a.action, a.state_s1, a.camera, a.lighting)
-              != (b.state_s0, b.action, b.state_s1, b.camera, b.lighting)
-              and [(s.spoken_text, s.delivery_notes) for s in lines]
-              != [(s.spoken_text, s.delivery_notes) for s in revised], "study scene or script unchanged")
+        def words(value):
+            return " ".join(_norm(value or "").split())
+
+        def direction(spec):
+            scene, lines = shot(spec)
+            visual = (scene.state_s0, scene.action, scene.state_s1, scene.lighting,
+                      scene.camera.framing, scene.camera.lens, scene.camera.movement)
+            script = [(words(s.spoken_text), words(s.delivery_notes)) for s in lines]
+            return tuple(map(words, visual)), [line for line in script if any(line)]
+
+        visual, script = direction(before)
+        revised, delivery = direction(after)
+        _need(visual != revised and script != delivery and delivery, "study scene or script unchanged")
+        previous = {words(q.criterion) for q in before.qa_expectations}
         _need(any(q.target == f"scene:{scene_id}" and q.claim_authority == "HYPOTHESIS"
-                  and (q.criterion, q.verification_method) not in {
-                      (p.criterion, p.verification_method) for p in before.qa_expectations}
-                  for q in after.qa_expectations), "study needs a new scene check")
+                  and words(q.criterion) not in previous for q in after.qa_expectations),
+              "study needs a new scene check")
 
         def review(spec):
             if type(spec) is not ProductionPackageSpec or spec != after:

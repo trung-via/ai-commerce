@@ -966,6 +966,18 @@ def test_scene_study_direct_consumer(direct, tmp_path, scene_id, question, actio
     plan["qa_expectations"].append(dict(check_id="study", target="scene:" + scene_id,
         criterion=check, verification_method="Compare entry, event and exit PTS on the actual cut.",
         claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    scene = next(s for s in plan["scenes"] if s["scene_id"] == scene_id)
+    line = next(s for s in plan["script"] if s["scene_id"] == scene_id)
+    old = next(s for s in before.scenes if s.scene_id == scene_id)
+    old_line = next(s for s in before.script if s.scene_id == scene_id)
+    scene.update(action="  " + old.action.upper(), lighting=old.lighting)
+    with pytest.raises(CreativeValidationError, match="unchanged"):
+        preflight()
+    scene.update(action=action, lighting=lighting)
+    line["delivery_notes"] = old_line.delivery_notes.replace(" ", "  ")
+    with pytest.raises(CreativeValidationError, match="unchanged"):
+        preflight()
+    line["delivery_notes"] = note
     review = preflight()
     assert review(before) is None
     with pytest.raises(CreativeValidationError, match="task changed"):
