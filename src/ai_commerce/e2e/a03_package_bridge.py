@@ -801,61 +801,12 @@ def _needs_mux(audio):
     return audio is not None and (not audio["audio_clock_only"] or audio["subtitle_mode"] == "burn")
 
 
-def run_script_first(package_path, output, *, package_sha256, direct_owner,
-                     direct_a10_request_sha256, critique, build_scene, **options):
-    """Start fresh offline scene work only from an accepted direct package.
-
-    critique(spec) returns per-scene editorial notes or None for revision.
-    build_scene(scene, script, note, directory) writes one local asset there
-    and returns its normal E01 row. No provider, automatic retry or release.
-    This orders callback execution, not the creation of underlying references.
-    """
-    raw = _read(package_path)
-    digest = _digest(package_sha256)
-    _, spec, mode = _package(raw, expected=digest, direct_owner=direct_owner,
-                             direct_a10_request_sha256=direct_a10_request_sha256)
-    _require(mode == "LOCAL_MARK_D_TRANSFER", "SCRIPT_FIRST_DIRECT_ONLY")
-    _timeline(spec, options.get("fps", 24))
-    root = _local(output)
-    _require(not root.exists() and root.parent.is_dir(), "PACKAGE_OUTPUT_NOT_EMPTY")
-    notes = critique(spec)
-    _require(type(notes) is dict and set(notes) == {s.scene_id for s in spec.scenes}
-             and all(type(v) is str and v.strip() for v in notes.values()),
-             "SCRIPT_FIRST_REVISE")
-    notes = notes.copy()
-    work = root.with_name(root.name + ".scenes")
-    _local(work)
-    try:
-        work.mkdir()
-    except FileExistsError as exc:
-        raise E01Error("SCRIPT_FIRST_RECONCILE_EXISTING") from exc
-    mapping = {}
-    for index, scene in enumerate(spec.scenes):
-        directory = work / str(index)
-        directory.mkdir()
-        lines = tuple(s for s in spec.script if s.scene_id == scene.scene_id)
-        row = build_scene(scene, lines, notes[scene.scene_id], directory)
-        _require(type(row) is dict and type(row.get("path")) is str,
-                 "SCRIPT_FIRST_ASSET_REQUIRED")
-        path = _local(row["path"])
-        _require(path.parent == directory and path.is_file(), "SCRIPT_FIRST_EXTERNAL_ASSET")
-        mapping[scene.scene_id] = dict(row)
-    # Reopen exact parent and use the existing media validation, custody and renderer.
-    result = run_package(package_path, mapping, root, package_sha256=digest,
-                         direct_owner=direct_owner,
-                         direct_a10_request_sha256=direct_a10_request_sha256, **options)
-    return {"render": result, "package_sha256": digest, "scene_notes": notes,
-            "creative_review": "PENDING", "publication_authority": "NONE"}
-
-
 def run_package(package_path, scene_assets, output, *, package_sha256=None, owner_receipt=None,
                 a04_receipt=None, a04_handoff_receipt_id=None, width=1080, height=1920,
                 fps=24, silence=True, audio_wav=None, audio_origin=None, subtitles_srt=None,
                 subtitle_mode="sidecar", subtitle_origin=None,
                 direct_owner=None, direct_a10_request_sha256=None, allow_motion=False):
-    """Preview/import only. For new direct editorial work use run_script_first.
-
-    Render local stills or explicitly enabled whole MP4 clips; supply the detached receipt ID from an existing
+    """Render local stills or explicitly enabled whole MP4 clips; supply the detached receipt ID from an existing
     verified A04 consumer. Its package binding is checked, not native reauthentication.
     """
     raw = _read(package_path)
