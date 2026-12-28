@@ -924,3 +924,75 @@ def test_direct_owner_assumption_fresh_no_m00_native_or_factual_claim(tmp_path, 
     package.write_bytes(raw + b" ")
     with pytest.raises(E01Error, match="PACKAGE_DIRECT_READINESS_UNVERIFIED"):
         verify_package(out, direct_owner=owner)
+
+
+@pytest.mark.parametrize("scene_id,question,action,lighting,note,check", [
+    ("s1", "Where does the first drop land?", "Hold the reflection as the first ring expands.",
+     "Raking amber light crosses the ripple then recedes.", "Stay silent through first contact.",
+     "Locate impact and follow one complete ring before the reflection fades."),
+    ("s2", "When is the wind gone?", "Settle the pan as the last ripples leave the lamp reflection.",
+     "Keep a narrow reflected highlight visible until still.", "Wait for stillness before voiceover.",
+     "Track the same highlight through the last distortion into a steady reflection."),
+])
+def test_scene_study_direct_consumer(direct, tmp_path, scene_id, question, action, lighting, note, check):
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    choice = dict(lesson="AC5-01.v1", question=question)
+    # A specular highlight cannot show a thumb driving the wheel or a column shift.
+    assert SceneStudy.select(task, lesson=choice["lesson"], question="MX Master 3S hand demo?",
+                             fit_reason=None) is None
+    study = SceneStudy.select(task, **choice, fit_reason="A changing reflection can reveal the event.")
+    body = _body(task)
+    baseline = wire(body)
+    plan = body["r3"]["production_spec"]
+    before = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"].append(study.rationale)
+    notes = {"s1": "Watch the impact.", "s2": "Retain the reflection.", scene_id: check}
+
+    def preflight():
+        return study.preflight(task, baseline=baseline, candidate=wire(body),
+                               scene_id=scene_id, critique=lambda spec: notes)
+
+    with pytest.raises(CreativeValidationError, match="unchanged"):
+        preflight()
+    next(s for s in plan["scenes"] if s["scene_id"] == scene_id).update(action=action, lighting=lighting)
+    next(s for s in plan["script"] if s["scene_id"] == scene_id)["delivery_notes"] = note
+    with pytest.raises(CreativeValidationError, match="new scene check"):
+        preflight()
+    plan["qa_expectations"].append(dict(check_id="study", target="scene:" + scene_id,
+        criterion=check, verification_method="Compare entry, event and exit PTS on the actual cut.",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    scene = next(s for s in plan["scenes"] if s["scene_id"] == scene_id)
+    line = next(s for s in plan["script"] if s["scene_id"] == scene_id)
+    old = next(s for s in before.scenes if s.scene_id == scene_id)
+    old_line = next(s for s in before.script if s.scene_id == scene_id)
+    scene.update(action="  " + old.action.upper(), lighting=old.lighting)
+    with pytest.raises(CreativeValidationError, match="unchanged"):
+        preflight()
+    scene.update(action=action, lighting=lighting)
+    line["delivery_notes"] = old_line.delivery_notes.replace(" ", "  ")
+    with pytest.raises(CreativeValidationError, match="unchanged"):
+        preflight()
+    line["delivery_notes"] = note
+    review = preflight()
+    assert review(before) is None
+    with pytest.raises(CreativeValidationError, match="task changed"):
+        study.preflight({**task, "authorization_ref": "different"}, baseline=baseline,
+                        candidate=wire(body), scene_id=scene_id, critique=lambda spec: notes)
+    assert m.inspect_a04_direct_readiness(owner, key)[2] is None
+    result = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == result
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == result.package_sha256
+    package = store._read("brain-production-packages", receipt["package_sha256"])
+    assert package["r2_receipt_sha256"] == result.r2_sha256
+    assert study.rationale in package["hypotheses"] and package["spec"] == plan
+    actual = ProductionPackageSpec.from_dict(package["spec"])
+    assert review(actual)[scene_id] == check
+    decline = study.preflight(task, baseline=baseline, candidate=wire(body),
+                              scene_id=scene_id, critique=lambda spec: None)
+    assert decline(actual) is None

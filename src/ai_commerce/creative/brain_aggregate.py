@@ -126,6 +126,10 @@ def parse_aggregate_r3(raw, *, durable_r2_projection, **identity):
     r2 = parse_aggregate_r2(raw, **identity)
     _need(type(durable_r2_projection) is A03AggregateR2 and durable_r2_projection == r2
           and r2.outcome == "SELECTED", "A03 R3 requires the exact selected R2 readback")
+    return _parse_selected_spec(raw, r2, identity)
+
+
+def _parse_selected_spec(raw, r2, identity):
     body = parse_brain_wire(raw, **{k: identity[k] for k in (
         "request_sha256", "reservation_id", "correlation_id",
     )})
@@ -243,3 +247,83 @@ def direct_a03_r3_records(record, observation_sha256, r2_sha256, parsed_r3):
         "model": "UNKNOWN", "effort": "UNKNOWN", "token_usage": None, "cost": None,
     }
     return pkg, r3
+
+
+@dataclass(frozen=True, slots=True)
+class SceneStudy:
+    """Optional editorial choice before drafting. Never a source ref or a quality verdict."""
+
+    binding: str
+    lesson: str
+    question: str
+    reason: str
+
+    @classmethod
+    def select(cls, record, *, lesson, question, fit_reason):
+        """The director evaluates fit against the registered brief. None explicitly abstains."""
+        if fit_reason is None:
+            return None
+        return cls(_hash(record), require_text(lesson, "versioned lesson"),
+                   require_text(question, "viewer question"), require_text(fit_reason, "brief fit"))
+
+    @property
+    def rationale(self):
+        return f"[{self.lesson}] {self.question} — {self.reason}"
+
+    def preflight(self, record, *, baseline, candidate, scene_id, critique):
+        """Compare uncommitted alternatives. Never persist or alter the one original answer.
+
+        Return a critique(spec) callback bound to the exact proposed spec. The caller
+        must still obtain normal owner acceptance, A04 readback and editorial critique.
+        """
+        _need(self.binding == _hash(record), "study task changed")
+        inputs = direct_a03_inputs(record)
+
+        def draft(raw):
+            r2 = parse_aggregate_r2(raw, **inputs)
+            _need(r2.outcome == "SELECTED", "study needs selected draft")
+            # Preview only. No durable R2 or package receipt is synthesized here.
+            body = read_json(raw.decode("utf-8"))
+            return body, _parse_selected_spec(raw, r2, inputs)[0]
+
+        old, before = draft(baseline)
+        new, after = draft(candidate)
+        _need(callable(critique) and old["r2"]["explore"] == new["r2"]["explore"]
+              and old["r3"]["evidence_refs"] == new["r3"]["evidence_refs"]
+              and before.narrative_intention == after.narrative_intention
+              and [s.scene_id for s in before.scenes] == [s.scene_id for s in after.scenes]
+              and old["r2"]["select"]["candidate_index"] == new["r2"]["select"]["candidate_index"]
+              and new["r2"]["select"]["rationale"] == self.rationale
+              and self.rationale != old["r2"]["select"]["rationale"], "study selection mismatch")
+        _need(self.rationale in new["r3"]["hypotheses"]
+              and self.rationale not in old["r3"]["hypotheses"], "study hypothesis missing")
+
+        def shot(spec):
+            scenes = {s.scene_id: s for s in spec.scenes}
+            _need(scene_id in scenes, "study scene missing")
+            return scenes[scene_id], [s for s in spec.script if s.scene_id == scene_id]
+
+        def words(value):
+            return " ".join(_norm(value or "").split())
+
+        def direction(spec):
+            scene, lines = shot(spec)
+            visual = (scene.state_s0, scene.action, scene.state_s1, scene.lighting,
+                      scene.camera.framing, scene.camera.lens, scene.camera.movement)
+            script = [(words(s.spoken_text), words(s.delivery_notes)) for s in lines]
+            return tuple(map(words, visual)), [line for line in script if any(line)]
+
+        visual, script = direction(before)
+        revised, delivery = direction(after)
+        _need(visual != revised and script != delivery and delivery, "study scene or script unchanged")
+        previous = {words(q.criterion) for q in before.qa_expectations}
+        _need(any(q.target == f"scene:{scene_id}" and q.claim_authority == "HYPOTHESIS"
+                  and words(q.criterion) not in previous for q in after.qa_expectations),
+              "study needs a new scene check")
+
+        def review(spec):
+            if type(spec) is not ProductionPackageSpec or spec != after:
+                return None
+            return critique(spec)
+
+        return review
