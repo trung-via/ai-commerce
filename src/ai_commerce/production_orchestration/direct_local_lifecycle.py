@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from ai_commerce.e2e import a03_package_bridge as bridge
 from ai_commerce.distribution import a03_assisted as assisted
@@ -70,20 +72,32 @@ def _pin(path, origin):
     return {"path": str(path), "sha256": sha, "size_bytes": size, "asset_origin": origin}
 
 
+def _validate_settings(*, width, height, fps, silence, allow_motion,
+                       audio_wav, audio_origin, subtitles_srt, subtitle_origin, channel):
+    require(all(type(v) is int and 0 < v <= 4096 for v in (width, height))
+            and type(fps) is int and 0 < fps <= 120
+            and type(silence) is bool and type(allow_motion) is bool
+            and type(channel) is str and channel in assisted.CHANNELS,
+            "DIRECT_LOCAL_SETTINGS_INVALID")
+    # Use the real renderer contract, including even H264 dimensions.
+    try:
+        bridge.RenderCanvas(width, height, fps)
+    except (TypeError, ValueError):
+        require(False, "DIRECT_LOCAL_SETTINGS_INVALID")
+    require((audio_wav is None) == (audio_origin is None)
+            and (subtitles_srt is None) == (subtitle_origin is None),
+            "DIRECT_AUDIO_SUBTITLE_PAIR")
+
+
 def _intent(scene_assets, *, width, height, fps, silence, allow_motion,
             audio_wav, audio_origin, subtitles_srt, subtitle_origin, channel):
     require(type(scene_assets) is dict and 0 < len(scene_assets) <= 64
             and all(type(k) is str and type(v) is dict
                     and set(v) == {"path", "asset_origin"} for k, v in scene_assets.items()),
             "DIRECT_SCENE_ASSETS_INVALID")
-    require(all(type(v) is int and 0 < v <= 4096 for v in (width, height))
-            and type(fps) is int and 0 < fps <= 120
-            and type(silence) is bool and type(allow_motion) is bool
-            and type(channel) is str and channel in assisted.CHANNELS,
-            "DIRECT_LOCAL_SETTINGS_INVALID")
-    require((audio_wav is None) == (audio_origin is None)
-            and (subtitles_srt is None) == (subtitle_origin is None),
-            "DIRECT_AUDIO_SUBTITLE_PAIR")
+    _validate_settings(width=width, height=height, fps=fps, silence=silence,
+        allow_motion=allow_motion, audio_wav=audio_wav, audio_origin=audio_origin,
+        subtitles_srt=subtitles_srt, subtitle_origin=subtitle_origin, channel=channel)
     return {"schema_version": "DirectLocalMediaIntent.v1",
             "assets": {k: _pin(v["path"], v["asset_origin"]) for k, v in scene_assets.items()},
             "width": width, "height": height, "fps": fps, "silence": silence,
@@ -346,7 +360,8 @@ def _complete(owner, handoff, output_contract):
     return owner.dispatch_local(key)
 
 
-def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_assets,
+def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_assets=None,
+                               critique=None, build_scene=None, imported_preview=False,
                                width=1080, height=1920, fps=24, silence=True, allow_motion=False,
                                audio_wav=None, audio_origin=None, subtitles_srt=None, subtitle_origin=None,
                                channel="tiktok"):
@@ -361,11 +376,78 @@ def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_asset
     require(all(type(g) is LocalAuthorization and g == replace(initial, route_id=route)
                 for g, route in zip(grants, ROUTES)), "DIRECT_LOCAL_GRANT_MISMATCH")
     original, pkg, result, readiness = _source(owner, a10_request_sha256)
+    raw = read_local(pkg, limit=bridge.MAX_JSON)
+    package = json.loads(raw)
+    root = _root(owner, a10_request_sha256)
+    existing = local_path(root / "intent.json")
+    # Validate pre-existing settings and optional supplied media before any
+    # fresh critique or builder callback can write a scene. The final intent
+    # still pins all media and rejects drift; no callback replay on failure.
+    fresh_scene_build = scene_assets is None and not existing.exists()
+    if fresh_scene_build:
+        _validate_settings(width=width, height=height, fps=fps, silence=silence,
+            allow_motion=allow_motion, audio_wav=audio_wav, audio_origin=audio_origin,
+            subtitles_srt=subtitles_srt, subtitle_origin=subtitle_origin, channel=channel)
+        pre_audio = _pin(audio_wav, audio_origin) if audio_wav is not None else None
+        pre_subtitles = _pin(subtitles_srt, subtitle_origin) if subtitles_srt is not None else None
+    if scene_assets is None:
+        require(not imported_preview, "DIRECT_PREVIEW_ASSETS_REQUIRED")
+        if existing.exists():
+            # Resume only this builder's committed work, never re-run it.
+            saved = json.loads(read_local(existing, limit=131072))
+            scene_assets = {k: {"path": v["path"], "asset_origin": v["asset_origin"]}
+                            for k, v in saved["assets"].items()}
+            for i, scene in enumerate(package["spec"]["scenes"]):
+                row = scene_assets.get(scene["scene_id"])
+                require(row and local_path(row["path"]).parent == local_path(root / "scenes" / str(i)),
+                        "DIRECT_PREVIEW_NOT_SCRIPT_FIRST")
+        else:
+            require(callable(critique) and callable(build_scene), "DIRECT_SCRIPT_FIRST_REQUIRED")
+            spec = bridge.ProductionPackageSpec.from_dict(package["spec"])
+            timeline = bridge._timeline(spec, fps)
+            # Supplied audio/subtitles are independent of the fresh scene
+            # assets. Reuse the exact downstream parser/clock/cue checks in
+            # a disposable custody root before any directing callback. This
+            # does not publish an E01 receipt or render a frame.
+            if pre_audio is not None or pre_subtitles is not None:
+                with TemporaryDirectory(prefix="ac-direct-input-") as scratch:
+                    registry = bridge.ArtifactRegistry(Path(scratch).resolve())
+                    bridge.m6.capture(registry, timeline, fps,
+                        wav=local_path(audio_wav) if pre_audio is not None else None,
+                        audio_origin=audio_origin,
+                        subtitle=local_path(subtitles_srt) if pre_subtitles is not None else None,
+                        subtitle_origin=subtitle_origin, subtitle_mode="sidecar")
+                require((pre_audio is None or _pin(audio_wav, audio_origin) == pre_audio)
+                        and (pre_subtitles is None or _pin(subtitles_srt, subtitle_origin) == pre_subtitles),
+                        "DIRECT_MEDIA_INPUT_CHANGED")
+            notes = critique(spec)
+            require(type(notes) is dict and set(notes) == {s.scene_id for s in spec.scenes}
+                    and all(type(v) is str and v.strip() for v in notes.values()),
+                    "DIRECT_SCRIPT_REVISE")
+            work = local_path(root / "scenes")
+            require(not work.exists(), "DIRECT_SCENES_RECONCILE")
+            work.mkdir(parents=True, exist_ok=False)
+            scene_assets = {}
+            for i, scene in enumerate(spec.scenes):
+                folder = local_path(work / str(i))
+                folder.mkdir()
+                lines = tuple(s for s in spec.script if s.scene_id == scene.scene_id)
+                row = build_scene(scene, lines, notes[scene.scene_id], folder)
+                require(type(row) is dict and type(row.get("path")) is str
+                        and local_path(row["path"]).parent == folder, "DIRECT_EXTERNAL_SCENE")
+                scene_assets[scene.scene_id] = dict(row)
+    else:
+        require(critique is None and build_scene is None, "DIRECT_AMBIGUOUS_SCENE_INPUT")
+        fixtures = type(scene_assets) is dict and all(
+            type(v) is dict and v.get("asset_origin") == "SYNTHETIC_FIXTURE"
+            for v in scene_assets.values())
+        require(existing.exists() or fixtures or imported_preview is True, "DIRECT_SCRIPT_FIRST_REQUIRED")
     intent = _intent(scene_assets, width=width, height=height, fps=fps, silence=silence,
                      allow_motion=allow_motion, audio_wav=audio_wav, audio_origin=audio_origin,
                      subtitles_srt=subtitles_srt, subtitle_origin=subtitle_origin, channel=channel)
-    raw = read_local(pkg, limit=bridge.MAX_JSON)
-    package = json.loads(raw)
+    if fresh_scene_build:
+        require(intent["audio"] == pre_audio and intent["subtitles"] == pre_subtitles,
+                "DIRECT_MEDIA_INPUT_CHANGED")
     require(set(intent["assets"]) == {s["scene_id"] for s in package["spec"]["scenes"]},
             "DIRECT_SCENE_ASSETS_INVALID")
     root = _root(owner, a10_request_sha256)
