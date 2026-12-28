@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from ai_commerce.e2e import a03_package_bridge as bridge
 from ai_commerce.distribution import a03_assisted as assisted
@@ -77,6 +79,11 @@ def _validate_settings(*, width, height, fps, silence, allow_motion,
             and type(silence) is bool and type(allow_motion) is bool
             and type(channel) is str and channel in assisted.CHANNELS,
             "DIRECT_LOCAL_SETTINGS_INVALID")
+    # Use the real renderer contract, including even H264 dimensions.
+    try:
+        bridge.RenderCanvas(width, height, fps)
+    except (TypeError, ValueError):
+        require(False, "DIRECT_LOCAL_SETTINGS_INVALID")
     require((audio_wav is None) == (audio_origin is None)
             and (subtitles_srt is None) == (subtitle_origin is None),
             "DIRECT_AUDIO_SUBTITLE_PAIR")
@@ -397,7 +404,22 @@ def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_asset
         else:
             require(callable(critique) and callable(build_scene), "DIRECT_SCRIPT_FIRST_REQUIRED")
             spec = bridge.ProductionPackageSpec.from_dict(package["spec"])
-            bridge._timeline(spec, fps)
+            timeline = bridge._timeline(spec, fps)
+            # Supplied audio/subtitles are independent of the fresh scene
+            # assets. Reuse the exact downstream parser/clock/cue checks in
+            # a disposable custody root before any directing callback. This
+            # does not publish an E01 receipt or render a frame.
+            if pre_audio is not None or pre_subtitles is not None:
+                with TemporaryDirectory(prefix="ac-direct-input-") as scratch:
+                    registry = bridge.ArtifactRegistry(Path(scratch).resolve())
+                    bridge.m6.capture(registry, timeline, fps,
+                        wav=local_path(audio_wav) if pre_audio is not None else None,
+                        audio_origin=audio_origin,
+                        subtitle=local_path(subtitles_srt) if pre_subtitles is not None else None,
+                        subtitle_origin=subtitle_origin, subtitle_mode="sidecar")
+                require((pre_audio is None or _pin(audio_wav, audio_origin) == pre_audio)
+                        and (pre_subtitles is None or _pin(subtitles_srt, subtitle_origin) == pre_subtitles),
+                        "DIRECT_MEDIA_INPUT_CHANGED")
             notes = critique(spec)
             require(type(notes) is dict and set(notes) == {s.scene_id for s in spec.scenes}
                     and all(type(v) is str and v.strip() for v in notes.values()),

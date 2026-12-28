@@ -474,6 +474,8 @@ def test_script_first_invalid_settings_do_not_create_scenes(direct, tmp_path):
         return {"path": str(target), "asset_origin": "SYNTHETIC_FIXTURE"}
     settings = dict(width=64, height=96, fps=2, critique=critique, build_scene=build)
     for invalid, error in (({"width": 0}, "DIRECT_LOCAL_SETTINGS_INVALID"),
+                            ({"width": 65}, "DIRECT_LOCAL_SETTINGS_INVALID"),
+                            ({"height": 1}, "DIRECT_LOCAL_SETTINGS_INVALID"),
                             ({"channel": "invalid"}, "DIRECT_LOCAL_SETTINGS_INVALID"),
                             ({"audio_wav": str(tmp_path / "unknown.wav")}, "DIRECT_AUDIO_SUBTITLE_PAIR"),
                             ({"audio_wav": str(tmp_path / "p5a-0.png"), "audio_origin": "INVALID"}, "DIRECT_LOCAL_ASSET_ORIGIN")):
@@ -485,3 +487,48 @@ def test_script_first_invalid_settings_do_not_create_scenes(direct, tmp_path):
     result = lane.run_direct_local_lifecycle(owner, key, grants=grants, **settings)
     assert [r.status for r in result] == ["SUCCESS"] * 3
     assert calls == ["critique", *assets]
+
+
+def test_script_first_m6_validation_before_effect_and_valid_retry(direct, tmp_path):
+    from test_a06_m6_audio_srt_assisted import wav, captions
+    owner, key, assets, grants = prepare(direct, tmp_path)
+    calls = []
+    def critique(spec):
+        calls.append("critique")
+        return {s.scene_id: "Show actual result" for s in spec.scenes}
+    def build(scene, lines, note, folder):
+        calls.append(scene.scene_id)
+        target = folder / "scene.png"
+        target.write_bytes(png(30 * len(calls)))
+        return {"path": str(target), "asset_origin": "SYNTHETIC_FIXTURE"}
+    settings = dict(width=64, height=96, fps=2, critique=critique, build_scene=build)
+    original, pkg, _, _ = lane._source(owner, key)
+    package = json.loads(pkg.read_bytes())
+    spec = lane.bridge.ProductionPackageSpec.from_dict(package["spec"])
+    frames = sum(s["duration_frames"] for s in lane.bridge._timeline(spec, 2))
+    import wave
+    bad_duration = wav(tmp_path / "wrong-duration.wav", seconds=frames // 2 + 1)
+    valid_audio = tmp_path / "valid.wav"
+    with wave.open(str(valid_audio), "wb") as stream:
+        stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        stream.writeframes(b"\xe8\x03" * (frames * 4000))
+    malformed = tmp_path / "invalid.srt"
+    malformed.write_text("not an SRT", encoding="utf-8")
+    valid_subtitle = captions(tmp_path / "valid.srt", "1\n00:00:00,200 --> 00:00:00,800\nFixture only\n")
+    for change in ({"audio_wav": next(iter(assets.values()))["path"], "audio_origin": "LOCAL_IMPORTED_PREVIEW"},
+                   {"audio_wav": str(bad_duration), "audio_origin": "SYNTHETIC_FIXTURE"},
+                   {"subtitles_srt": str(malformed), "subtitle_origin": "LOCAL_IMPORTED_PREVIEW"}):
+        with pytest.raises(lane.bridge.E01Error):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, **(settings | change))
+        root = lane._root(owner, key)
+        assert calls == []
+        assert not (root / "scenes").exists() and not (root / "intent.json").exists()
+        assert len(rows(owner)) == 1
+    valid = settings | {"audio_wav": str(valid_audio), "audio_origin": "SYNTHETIC_FIXTURE",
+                        "subtitles_srt": str(valid_subtitle), "subtitle_origin": "SYNTHETIC_FIXTURE"}
+    outcome = lane.run_direct_local_lifecycle(owner, key, grants=grants, **valid)
+    assert [r.status for r in outcome] == ["SUCCESS"] * 3
+    assert calls == ["critique", *assets]
+    before = rows(owner)
+    assert [r.event for r in lane.run_direct_local_lifecycle(owner, key, grants=grants, **valid)] == [r.event for r in outcome]
+    assert rows(owner) == before and calls == ["critique", *assets]
