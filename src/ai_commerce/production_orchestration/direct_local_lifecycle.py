@@ -70,12 +70,8 @@ def _pin(path, origin):
     return {"path": str(path), "sha256": sha, "size_bytes": size, "asset_origin": origin}
 
 
-def _intent(scene_assets, *, width, height, fps, silence, allow_motion,
-            audio_wav, audio_origin, subtitles_srt, subtitle_origin, channel):
-    require(type(scene_assets) is dict and 0 < len(scene_assets) <= 64
-            and all(type(k) is str and type(v) is dict
-                    and set(v) == {"path", "asset_origin"} for k, v in scene_assets.items()),
-            "DIRECT_SCENE_ASSETS_INVALID")
+def _validate_settings(*, width, height, fps, silence, allow_motion,
+                       audio_wav, audio_origin, subtitles_srt, subtitle_origin, channel):
     require(all(type(v) is int and 0 < v <= 4096 for v in (width, height))
             and type(fps) is int and 0 < fps <= 120
             and type(silence) is bool and type(allow_motion) is bool
@@ -84,6 +80,17 @@ def _intent(scene_assets, *, width, height, fps, silence, allow_motion,
     require((audio_wav is None) == (audio_origin is None)
             and (subtitles_srt is None) == (subtitle_origin is None),
             "DIRECT_AUDIO_SUBTITLE_PAIR")
+
+
+def _intent(scene_assets, *, width, height, fps, silence, allow_motion,
+            audio_wav, audio_origin, subtitles_srt, subtitle_origin, channel):
+    require(type(scene_assets) is dict and 0 < len(scene_assets) <= 64
+            and all(type(k) is str and type(v) is dict
+                    and set(v) == {"path", "asset_origin"} for k, v in scene_assets.items()),
+            "DIRECT_SCENE_ASSETS_INVALID")
+    _validate_settings(width=width, height=height, fps=fps, silence=silence,
+        allow_motion=allow_motion, audio_wav=audio_wav, audio_origin=audio_origin,
+        subtitles_srt=subtitles_srt, subtitle_origin=subtitle_origin, channel=channel)
     return {"schema_version": "DirectLocalMediaIntent.v1",
             "assets": {k: _pin(v["path"], v["asset_origin"]) for k, v in scene_assets.items()},
             "width": width, "height": height, "fps": fps, "silence": silence,
@@ -366,6 +373,16 @@ def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_asset
     package = json.loads(raw)
     root = _root(owner, a10_request_sha256)
     existing = local_path(root / "intent.json")
+    # Validate pre-existing settings and optional supplied media before any
+    # fresh critique or builder callback can write a scene. The final intent
+    # still pins all media and rejects drift; no callback replay on failure.
+    fresh_scene_build = scene_assets is None and not existing.exists()
+    if fresh_scene_build:
+        _validate_settings(width=width, height=height, fps=fps, silence=silence,
+            allow_motion=allow_motion, audio_wav=audio_wav, audio_origin=audio_origin,
+            subtitles_srt=subtitles_srt, subtitle_origin=subtitle_origin, channel=channel)
+        pre_audio = _pin(audio_wav, audio_origin) if audio_wav is not None else None
+        pre_subtitles = _pin(subtitles_srt, subtitle_origin) if subtitles_srt is not None else None
     if scene_assets is None:
         require(not imported_preview, "DIRECT_PREVIEW_ASSETS_REQUIRED")
         if existing.exists():
@@ -406,6 +423,9 @@ def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_asset
     intent = _intent(scene_assets, width=width, height=height, fps=fps, silence=silence,
                      allow_motion=allow_motion, audio_wav=audio_wav, audio_origin=audio_origin,
                      subtitles_srt=subtitles_srt, subtitle_origin=subtitle_origin, channel=channel)
+    if fresh_scene_build:
+        require(intent["audio"] == pre_audio and intent["subtitles"] == pre_subtitles,
+                "DIRECT_MEDIA_INPUT_CHANGED")
     require(set(intent["assets"]) == {s["scene_id"] for s in package["spec"]["scenes"]},
             "DIRECT_SCENE_ASSETS_INVALID")
     root = _root(owner, a10_request_sha256)

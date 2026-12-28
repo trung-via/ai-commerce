@@ -459,3 +459,29 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
     assert events == ["critique", *assets]
     assert [r.event for r in fresh(review)] == [r.event for r in result]
     assert events == ["critique", *assets]
+
+
+def test_script_first_invalid_settings_do_not_create_scenes(direct, tmp_path):
+    owner, key, assets, grants = prepare(direct, tmp_path)
+    calls = []
+    def critique(spec):
+        calls.append("critique")
+        return {s.scene_id: "Visible result" for s in spec.scenes}
+    def build(scene, lines, note, folder):
+        calls.append(scene.scene_id)
+        target = folder / "scene.png"
+        target.write_bytes(png(30 * len(calls)))
+        return {"path": str(target), "asset_origin": "SYNTHETIC_FIXTURE"}
+    settings = dict(width=64, height=96, fps=2, critique=critique, build_scene=build)
+    for invalid, error in (({"width": 0}, "DIRECT_LOCAL_SETTINGS_INVALID"),
+                            ({"channel": "invalid"}, "DIRECT_LOCAL_SETTINGS_INVALID"),
+                            ({"audio_wav": str(tmp_path / "unknown.wav")}, "DIRECT_AUDIO_SUBTITLE_PAIR"),
+                            ({"audio_wav": str(tmp_path / "p5a-0.png"), "audio_origin": "INVALID"}, "DIRECT_LOCAL_ASSET_ORIGIN")):
+        with pytest.raises(OrchestrationError, match=error):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, **(settings | invalid))
+        assert calls == []
+        root = lane._root(owner, key)
+        assert not (root / "scenes").exists() and not (root / "intent.json").exists()
+    result = lane.run_direct_local_lifecycle(owner, key, grants=grants, **settings)
+    assert [r.status for r in result] == ["SUCCESS"] * 3
+    assert calls == ["critique", *assets]
