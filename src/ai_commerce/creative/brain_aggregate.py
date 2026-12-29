@@ -153,6 +153,37 @@ DIRECT_PACKAGE_SCHEMA = "A03DirectProductionPackage.v1"
 DIRECT_R3_SCHEMA = "A03DirectR3Readback.v1"
 
 
+def direct_cue_onset(*, original, readiness, manifest, video_sha256, scene_start, check_id,
+                     fps, observations, hold_frames):
+    """Bound the first sustained cue in a complete scene, in absolute output frames.
+
+    Caller supplies one True (seen), False (absent) or None (unknown) per frame
+    in presentation order after checking timestamps. Return earliest possible
+    and earliest fully observed run starts. None means no such run. Neither
+    bound certifies perception, causation or the caller's pixel classification.
+    """
+    _, offset, _, checks = direct_scene_at_frame(
+        original=original, readiness=readiness, manifest=manifest,
+        video_sha256=video_sha256, frame_index=scene_start)
+    _need(offset == 0 and type(check_id) is str
+          and sum(q.check_id == check_id for q in checks) == 1, "cue scene or check mismatch")
+    _need(type(fps) is int and fps == manifest["video_verification"]["fps"], "cue fps mismatch")
+    row = next(r for r in manifest["scene_timeline"] if r["start_frame"] == scene_start)
+    _need(type(observations) in (list, tuple) and len(observations) == row["duration_frames"]
+          and type(hold_frames) is int and 0 < hold_frames <= len(observations), "cue length mismatch")
+    possible = confirmed = None
+    maybe = known = 0
+    for index, value in enumerate(observations, scene_start):
+        _need(value is None or type(value) is bool, "invalid cue observation")
+        maybe = 0 if value is False else maybe + 1
+        known = known + 1 if value is True else 0
+        if maybe == hold_frames and possible is None:
+            possible = index - hold_frames + 1
+        if known == hold_frames and confirmed is None:
+            confirmed = index - hold_frames + 1
+    return possible, confirmed
+
+
 def direct_a03_task_record(task, *, a10_request_sha256, a10_receipt_sha256=None, authorization_ref, a10_assumption_sha256=None):
     """Pure local transfer task, never Wake or provider authority.
 
