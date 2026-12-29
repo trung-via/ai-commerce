@@ -996,3 +996,99 @@ def test_scene_study_direct_consumer(direct, tmp_path, scene_id, question, actio
     decline = study.preflight(task, baseline=baseline, candidate=wire(body),
                               scene_id=scene_id, critique=lambda spec: None)
     assert decline(actual) is None
+
+
+@pytest.mark.parametrize("question,initial,action,result,reaction,end,check", [
+    ("Còn gì sau khi dọn bàn?", "Bàn làm việc đầy giấy, một mẩu giấy dính khuỷu tay",
+     "Thu giấy vào khay rồi giơ tay", "Bàn sạch, còn mẩu giấy trên tay áo",
+     "Nhìn tay áo rồi đặt mẩu cuối vào khay", "Mẩu giấy trong khay",
+     "Thấy mẩu giấy trước lúc chủ nhân nhìn xuống"),
+    ("Ai đang giữ vé?", "Người đi tàu tìm trong túi áo, vé kẹp trên bìa sổ",
+     "Mở sổ ra, cạnh vé ló trên mép", "Vé lộ rõ, mắt còn nhìn túi",
+     "Nhìn lên rồi rút vé", "Vé trong tay", "Đọc được mép vé trước khi nhân vật nhìn lên"),
+])
+def test_scene_study_fixed_runtime_cut(direct, tmp_path, question, initial, action, result, reaction, end, check):
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from ai_commerce.e2e.a03_package_bridge import _timeline
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-03.v1", question=question,
+                              fit_reason="Cho người xem một nhịp phát hiện trước phản ứng")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    body["r2"]["explore"][0].update(title="Cận kết quả", premise=result, visual_direction="Chỉ đồ vật")
+    body["r2"]["explore"][1].update(title="Người xem đi trước", premise=action,
+                                    visual_direction="Tay và vật chung khung")
+    body["r2"]["select"]["rationale"] = "Giữ diễn tiến."
+    body["r2"]["develop"]["edits"] = {"title": "Còn một thứ"}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Trung tính", lighting_direction="Đèn nền mềm",
+                physics_invariants=["Vật không tự biến mất"],
+                temporal_invariants=["Thấy vật trước khi đổi hướng mắt"], creative_freedoms=["Màu nền"])
+    for k, (s0, act, s1) in enumerate(((initial, action, result), (result, reaction, end))):
+        plan["scenes"][k].update(duration_seconds=2, state_s0=s0, action=act, state_s1=s1,
+                                 lighting="Phơi sáng cố định", visual_style="Tự nhiên",
+                                 camera=dict(framing="Mắt, tay và vật", lens="50mm", movement="tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ vị trí vật qua điểm cắt")
+    plan["script"][0]["delivery_notes"] = "Im lặng, vật lộ ở 1,75 s, cắt 2 s."
+    plan["script"][1]["delivery_notes"] = "Đổi hướng mắt ngay lúc cắt, im lặng."
+    plan["qa_expectations"][0].update(criterion="Kết quả rõ", verification_method="Xem khung cuối")
+    body["r3"].update(production_spec=plan, hypotheses=["Khoảng dừng có thể làm rõ chi tiết"])
+    baseline = wire(body)
+    before = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"].append(study.rationale)
+    plan["qa_expectations"][0].update(claim_authority="HYPOTHESIS", criterion=check,
+                                      verification_method="So khung 42, 59 và 60 ở 24 fps")
+    notes = {"s1": check, "s2": reaction}
+
+    def preview(first=2.5, second=1.5, fps=24):
+        plan["scenes"][0]["duration_seconds"] = first
+        plan["scenes"][1]["duration_seconds"] = second
+        return study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1",
+                               critique=lambda spec: notes, timing_fps=fps)
+
+    with pytest.raises(CreativeValidationError, match="unchanged"):
+        preview()
+    plan["script"][0]["delivery_notes"] = "Im lặng, vật lộ ở 1,75 s, giữ tới 2,5 s."
+    for fps in (True, 0, 24.5):
+        with pytest.raises(CreativeValidationError, match="invalid study fps"):
+            preview(fps=fps)
+    with pytest.raises(CreativeValidationError, match="unchanged"):
+        preview(fps=None)
+    with pytest.raises(CreativeValidationError, match="unchanged"):
+        preview(2, 2)
+    with pytest.raises(CreativeValidationError, match="length changed"):
+        preview(2.5, 2)
+    with pytest.raises(CreativeValidationError, match="fractional"):
+        preview(2.01, 1.99)
+    for row, field in ((plan["scenes"][0], "action"), (plan["script"][1], "delivery_notes")):
+        original = row[field]
+        row[field] = "Different content"
+        with pytest.raises(CreativeValidationError, match="direction drift"):
+            preview()
+        row[field] = original
+
+    review = preview()
+    assert review(before) is None
+    assert m.inspect_a04_direct_readiness(owner, key)[2] is None
+    result = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == result
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == result.package_sha256
+    package = store._read("brain-production-packages", receipt["package_sha256"])
+    assert package["r2_receipt_sha256"] == result.r2_sha256
+    assert study.rationale in package["hypotheses"] and package["spec"] == plan
+    actual = ProductionPackageSpec.from_dict(package["spec"])
+    assert review(actual) == notes
+    assert actual.qa_expectations[0].criterion == check
+    for spec, boundary in ((before, 48), (actual, 60)):
+        first, second = _timeline(spec, 24)
+        assert first["duration_frames"] == second["start_frame"] == boundary
+        assert boundary + second["duration_frames"] == 96
+        assert first["script_segments"] == [spec.script[0].to_dict()]
