@@ -249,6 +249,66 @@ def direct_a03_r3_records(record, observation_sha256, r2_sha256, parsed_r3):
     return pkg, r3
 
 
+@dataclass(frozen=True)
+class PairedFraming:
+    """Two required extents in one source raster. Half-open pixel boxes, no auto-crop."""
+
+    target_id: str
+    scene_id: str
+    width: int
+    height: int
+    visible: tuple[int, int, int, int]
+    reference: tuple[int, int, int, int]
+    subject: tuple[int, int, int, int]
+
+    def __post_init__(self):
+        require_text(self.target_id, "video target")
+        require_text(self.scene_id, "paired scene")
+        _need(all(type(n) is int and n > 0 for n in (self.width, self.height)), "invalid raster")
+        for box in (self.visible, self.reference, self.subject):
+            _need(type(box) is tuple and len(box) == 4 and all(type(n) is int for n in box)
+                  and 0 <= box[0] < box[2] <= self.width and 0 <= box[1] < box[3] <= self.height,
+                  "invalid source rectangle")
+        _need(self.reference != self.subject, "duplicate extent")
+
+    def clipped(self):
+        """Geometry only. Cannot detect occlusion, contrast loss or actual motion."""
+        x, y, right, bottom = self.visible
+        return tuple(label for label, (a, b, c, d) in (
+            ("reference", self.reference), ("subject", self.subject)
+        ) if not (x <= a and y <= b and right >= c and bottom >= d))
+
+    def expectation(self, check_id, criterion):
+        from .models import QAExpectation
+
+        method = (f"Inspect {self.target_id} {self.width}x{self.height} pixel boxes [start,end) "
+                  f"visible={self.visible} reference={self.reference} subject={self.subject} together")
+        return QAExpectation(check_id, f"scene:{self.scene_id}", criterion, method, "HYPOTHESIS")
+
+    def preflight(self, critique, *, check_id, criterion):
+        """Optional Q2 wrapper. Bind the planned crop to the package and preserve editorial refusal."""
+        _need(callable(critique), "missing critique")
+        expected = self.expectation(check_id, criterion)
+
+        def review(spec):
+            if type(spec) is not ProductionPackageSpec or self.clipped():
+                return None
+            if [q for q in spec.qa_expectations if q.check_id == check_id] != [expected]:
+                return None
+            targets = [t for t in spec.media_targets if t.target_id == self.target_id]
+            if len(targets) != 1 or targets[0].media_kind != "video" or self.scene_id not in targets[0].scene_refs:
+                return None
+            ratio = targets[0].aspect_ratio.split(":")
+            if len(ratio) != 2 or not all(s.isascii() and s.isdigit() and 0 < len(s) <= 9 for s in ratio):
+                return None
+            w, h = map(int, ratio)
+            if not w or not h or self.width * h != self.height * w:
+                return None
+            return critique(spec)
+
+        return review
+
+
 @dataclass(frozen=True, slots=True)
 class SceneStudy:
     """Optional editorial choice before drafting. Never a source ref or a quality verdict."""
@@ -388,63 +448,3 @@ def direct_scene_at_frame(*, original, readiness, manifest, video_sha256, frame_
         start = end
     _need(found is not None and start == video["frame_count"], "review frame outside timeline")
     return found
-
-
-@dataclass(frozen=True)
-class PairedFraming:
-    """Two required extents in one source raster. Half-open pixel boxes, no auto-crop."""
-
-    target_id: str
-    scene_id: str
-    width: int
-    height: int
-    visible: tuple[int, int, int, int]
-    reference: tuple[int, int, int, int]
-    subject: tuple[int, int, int, int]
-
-    def __post_init__(self):
-        require_text(self.target_id, "video target")
-        require_text(self.scene_id, "paired scene")
-        _need(all(type(n) is int and n > 0 for n in (self.width, self.height)), "invalid raster")
-        for box in (self.visible, self.reference, self.subject):
-            _need(type(box) is tuple and len(box) == 4 and all(type(n) is int for n in box)
-                  and 0 <= box[0] < box[2] <= self.width and 0 <= box[1] < box[3] <= self.height,
-                  "invalid source rectangle")
-        _need(self.reference != self.subject, "duplicate extent")
-
-    def clipped(self):
-        """Geometry only. Cannot detect occlusion, contrast loss or actual motion."""
-        x, y, right, bottom = self.visible
-        return tuple(label for label, (a, b, c, d) in (
-            ("reference", self.reference), ("subject", self.subject)
-        ) if not (x <= a and y <= b and right >= c and bottom >= d))
-
-    def expectation(self, check_id, criterion):
-        from .models import QAExpectation
-
-        method = (f"Inspect {self.target_id} {self.width}x{self.height} pixel boxes [start,end) "
-                  f"visible={self.visible} reference={self.reference} subject={self.subject} together")
-        return QAExpectation(check_id, f"scene:{self.scene_id}", criterion, method, "HYPOTHESIS")
-
-    def preflight(self, critique, *, check_id, criterion):
-        """Optional Q2 wrapper. Bind the planned crop to the package and preserve editorial refusal."""
-        _need(callable(critique), "missing critique")
-        expected = self.expectation(check_id, criterion)
-
-        def review(spec):
-            if type(spec) is not ProductionPackageSpec or self.clipped():
-                return None
-            if [q for q in spec.qa_expectations if q.check_id == check_id] != [expected]:
-                return None
-            targets = [t for t in spec.media_targets if t.target_id == self.target_id]
-            if len(targets) != 1 or targets[0].media_kind != "video" or self.scene_id not in targets[0].scene_refs:
-                return None
-            ratio = targets[0].aspect_ratio.split(":")
-            if len(ratio) != 2 or not all(s.isascii() and s.isdigit() and 0 < len(s) <= 9 for s in ratio):
-                return None
-            w, h = map(int, ratio)
-            if not w or not h or self.width * h != self.height * w:
-                return None
-            return critique(spec)
-
-        return review

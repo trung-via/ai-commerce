@@ -545,6 +545,19 @@ def test_paired_framing_crop_and_target_drift():
             replace(pair, reference=box)
 
 
+def test_paired_framing_does_not_infer_disclosure_from_action():
+    from ai_commerce.creative.brain_aggregate import PairedFraming
+
+    # Hypothetical 4:5 window on the existing 9:16 illustration.
+    action = PairedFraming("preview", "s2", 1080, 1920, (0, 285, 1080, 1635),
+                           (579, 592, 601, 752), (158, 1240, 958, 1504))
+    labels = replace(action, reference=(60, 60, 503, 121), subject=(200, 1790, 880, 1830))
+    assert action.clipped() == ()
+    assert labels.clipped() == ("reference", "subject")
+    assert replace(labels, visible=(0, 510, 1080, 1860)).clipped() == ("reference",)
+    assert replace(labels, visible=(0, 0, 1080, 1920)).clipped() == ()
+
+
 def test_direct_register_accept_r2_r3_readiness_no_wake(direct, tmp_path, monkeypatch):
     owner, key, store, scope, req = direct
     task = m.register_a03_direct_task(owner, key)

@@ -51,3 +51,13 @@ Không gắn bài học vào lịch sử dựng. Kiểm SHA-256 V2 a7ba2215a22b�
 Với ngưỡng 5/9/15, lần đầu báo ở 36 px bên trái là f307/308/308, bên phải f313/313/314. Ở f335 mốc V3 cách biên 26 và 31 px, V2 45 và 72 px tại ngưỡng 9. Đây là thử che giả định, không có bằng chứng bản phát thực bị cắt. MX Master 3S vẫn là đối chứng âm. Ảnh chuột tĩnh và bảng chạy dù đủ cả hai vùng không chứng minh thao tác tay.
 
 **Q5 thử số.** Chỉ nếu brief thật đòi hai biên 36 px, giữ tâm x360 và thu đồng đều phần sản phẩm. Tỷ lệ 98% cho 32,68 và 37,58 px còn mất trái. 97% cho 36,02 px quá sát. 96% cho 39,36 và 44,16 px, ứng viên để kiểm lại sau raster, mã hóa, chuyển cảnh và ở kích thước điện thoại. Chưa chỉnh video. Giữ V3 gốc khi không có cửa che. **Q6** chưa có dữ liệu hành vi. Chưa có dựng mới từ hai nháp hay kiểm mù độc lập. Chưa đưa vào hướng dẫn năm phương pháp.
+
+## Đối chứng MX · đủ hai vùng nhưng sai ngữ cảnh
+
+Đọc riêng bản Script First SHA-256 5148838d6966… ở 1080×1920. Gói 4b00f1fa55bf… có target preview 9:16. Đối chiếu hash response, R2, R3, readiness, manifest và output, direct_scene_at_frame ánh xạ đủ 144 khung s2 [72,216), [3,9) s về qa-s2. Ghép cục bộ với #2793–95, direct_review_gaps trên PTS thật 1/12288 s không thiếu khung. Đủ thời gian và vùng không chứng minh có tay thật.
+
+Ở f88, 3,667 s, thấy ngón cái vẽ, bánh và bảng. Chọn hộp gân [579,601)×[592,752), vùng bảng [158,958)×[1240,1504). Kiểm riêng hai thông báo nhận diện minh họa ở [60,503)×[60,121) và [200,880)×[1790,1830). Đo luma >120 trong phần lõi x[100,460) y[68,112) và x[200,880) y[1790,1830) của 144 khung, có 3434–3435 và 2843–2844 pixel. So với f88, MAE tối đa dưới 0,041 mức xám. Đây là kiểm ổn định vùng sau khi đọc chữ mẫu, không phải OCR từng hình.
+
+- Giả định cửa 4:5 ngang đủ 1080, y[285,1635). Giữ gân và bảng nhưng bỏ cả hai thông báo. Xem thêm cửa y[284,1634) để căn chẵn khi giải mã ở f88, vẫn còn nhãn dữ liệu giả lập của bảng. Nhãn này không giải thích nguồn hình thao tác. Không tuyên bố đã có xuất bản 4:5.
+- Quét mọi vị trí y nguyên. 417/571 cửa cao 1350 giữ trọn hai vùng hành động. Trong đó 326 không giữ trọn thông báo nào, 287 hoàn toàn không giao cả hai thông báo. Không cửa nào giữ đủ cả bốn hộp. Với chiều cao 1080 có 169/841 cửa giữ cả gân lẫn bảng và cả 169 mất hẳn hai thông báo.
+- Q5 thử dịch xuống y[510,1860) ở f88 lấy lại chú thích cuối, nhưng cắt đỉnh chuột và vẫn mất nhãn đầu. Loại phương án dịch đơn thuần. Giữ 9:16 theo target thật. Nếu có yêu cầu chuyển tỷ lệ, bố trí lại nhãn minh họa trong vùng nhìn và kiểm cỡ chữ sau thu nhỏ hoặc giữ toàn khung có đệm. Chưa sửa media. Không coi việc giữ nhãn là chứng cứ thao tác thật.
