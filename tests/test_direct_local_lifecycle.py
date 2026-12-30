@@ -376,6 +376,169 @@ def test_owner_product_advisory_editorial_forward_and_portable_rejection(tmp_pat
     assert lane.assisted.inspect_a03_package(a08, source=e01, direct_owner=owner) == output
 
 
+def test_landmark_order_and_unknowns():
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, landmark_candidates, same_landmark_row
+
+    assert same_landmark_row(overview_key="H", detail_key="H")
+    assert not same_landmark_row(overview_key="H", detail_key="I")
+    assert not same_landmark_row(overview_key="H", detail_key=None)
+    for pair in ((None, None), ("H", " H"), (True, "H"), ("H", "")):
+        with pytest.raises(CreativeValidationError):
+            same_landmark_row(overview_key=pair[0], detail_key=pair[1])
+    # Two leading digits alone can uniquely match H even on a crop of column I.
+    assert landmark_candidates(layout=["23", "23", "24", "25"], detail=["24", "25"],
+                               picked=0, direction="unknown") == (2,)
+    args = dict(layout=["o", "A", "o", "B", "o"], detail=["A", "o"], picked=1, direction="unknown")
+    assert landmark_candidates(**args) == (0, 2)
+    assert landmark_candidates(**dict(args, direction="forward")) == (2,)
+    assert landmark_candidates(**dict(args, direction="reverse")) == (0,)
+    assert landmark_candidates(**dict(args, detail=["A", None, "B"])) == (2,)
+    assert landmark_candidates(**dict(args, detail=["A", "B"])) == ()
+    assert landmark_candidates(**dict(args, detail=["a", "o"])) == ()
+    assert landmark_candidates(layout=["é"], detail=["e\u0301"], direction="unknown", picked=0) == (0,)
+    for change in (dict(layout=[]), dict(layout=["A", None]), dict(detail="Ao"), dict(detail=[]),
+                   dict(detail=["", "o"]), dict(detail=["A ", "o"]), dict(direction="left"),
+                   dict(picked=True), dict(picked=-1), dict(picked=2), dict(detail=["o"] * 6)):
+        with pytest.raises(CreativeValidationError):
+            landmark_candidates(**dict(args, **change))
+
+
+@pytest.mark.parametrize("question,object_name,left,right,verb,result", [
+    ("Khách lấy đúng hộp giữa hai mốc không?", "hộp trơn", "hộp sọc", "hộp chấm",
+     "Nhấc hộp trơn", "Chỗ giữa trống, các hộp bên cạnh đứng yên"),
+    ("Người chơi gõ đúng phím trên thẻ không?", "phím trắng", "phím đỏ", "phím xanh",
+     "Gõ phím trắng", "Dùi nhấc lên, phím về vị trí cũ"),
+])
+@pytest.mark.parametrize("mode", ["pair", "triple", "reversed", "alone", "ambiguous", "wrong", "hidden", "gap",
+                                  "wrong_row", "unmarked"])
+def test_landmark_cut_delivery(direct, tmp_path, question, object_name, left, right, verb, result, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, with_landmark_cut
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-14.v1", question=question,
+                              fit_reason=f"Có nhiều {object_name}, cần giữ mốc khi đổi cỡ hình")
+    layout = [object_name, left, object_name, right, object_name]
+    key_mark = "hàng có dấu sao"
+    observed = {"wrong_row": "hàng có dấu cộng", "unmarked": None}.get(mode, key_mark)
+    overview = f"Sơ đồ {key_mark} từ trái sang phải " + " / ".join(layout)
+    intention = f"Chỉ {object_name} ở vị trí thứ ba trên sơ đồ"
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Cận vật", "Từ sơ đồ tới vật")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["critique"][0]["text"] = "Thiếu vị trí"
+    body["r2"]["critique"][1]["text"] = "Có thể đảo hướng"
+    body["r2"]["select"]["rationale"] = "Đổi cỡ hình"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tối giản", lighting_direction="Hắt mềm",
+                physics_invariants=["Thứ tự vật cố định"], temporal_invariants=["Chỉ trước khi thao tác"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((overview, intention, intention), (object_name, verb, result))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                lighting="Hắt mềm", visual_style="Tối giản",
+                                camera=dict(framing=("Toàn sơ đồ", "Cận riêng vật")[i], lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Đổi từ sơ đồ sang vật")
+    plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
+    plan["script"][1]["delivery_notes"] = "Im lặng. Cận riêng vật"
+    plan["qa_expectations"][0].update(criterion=intention, verification_method="Xem sơ đồ")
+    body["r3"].update(production_spec=plan, hypotheses=["Đổi cỡ hình"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    detail, picked, direction = {
+        "pair": ([left, object_name], 1, "forward"),
+        "triple": ([left, object_name, right], 1, "unknown"),
+        "reversed": ([right, object_name, left], 1, "reverse"),
+        "alone": ([object_name], 0, "unknown"),
+        "ambiguous": ([left, object_name], 1, "unknown"),
+        "wrong": ([object_name, left], 0, "forward"),
+        "hidden": ([left, None, right], 1, "unknown"),
+        "gap": ([left, right], 1, "forward"),
+        "wrong_row": ([left, object_name, right], 1, "unknown"),
+        "unmarked": ([left, object_name, right], 1, "unknown"),
+    }[mode]
+    view = (observed or "khuất dấu hàng") + " · " + " / ".join(v or "khuất" for v in detail)
+    cue = f"Im lặng. Hướng {direction}. Thấy {view}. Thao tác ở vị trí {picked + 1} trong hình"
+    criterion = f"Đúng {key_mark}. Chỉ một vị trí khớp và thấy rõ vật được chọn giữa {left} và {right} trên sơ đồ"
+    plan["scenes"][1].update(state_s0=view, action=f"{verb} ở ô {picked + 1} trong hình")
+    plan["scenes"][1]["camera"]["framing"] = view
+    plan["script"][1]["delivery_notes"] = cue
+    plan["qa_expectations"].append(dict(check_id="locate2", target="scene:s2", criterion=criterion,
+        verification_method="Đọc thứ tự trước khi tay che vật, so với s1",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": intention, "s2": criterion}
+
+    def critique(spec):
+        if (spec.scenes[0].state_s0 != overview or spec.scenes[1].state_s0 != view
+                or spec.script[1].delivery_notes != cue):
+            return None
+        return notes
+
+    card = dict(overview_id="s1", detail_id="s2", check_id="locate2", layout=layout, intended=2,
+                detail=detail, picked=picked, direction=direction, overview_key=key_mark, detail_key=observed)
+    guarded = with_landmark_cut(critique, **card)
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=guarded)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode in ("pair", "triple", "reversed") else None
+    assert review(old) is None and critique(current) == notes and review(current) == expected
+    if mode == "triple":
+        from ai_commerce.creative.brain_aggregate import CreativeValidationError
+
+        for change in (dict(overview_id="other"), dict(detail_id="other"), dict(check_id="qa1")):
+            assert with_landmark_cut(critique, **dict(card, **change))(current) is None
+        for change in (dict(intended=True), dict(intended=5), dict(detail_id="s1")):
+            with pytest.raises(CreativeValidationError):
+                with_landmark_cut(critique, **dict(card, **change))
+        assert guarded(replace(current, transitions=(replace(current.transitions[0], kind="dissolve"),))) is None
+        detail[1] = None
+        assert with_landmark_cut(critique, **card)(current) is None
+        assert review(current) == notes
+    first, second = current.scenes
+
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == expected
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        if scene == first:
+            assert note == intention and lines[0].delivery_notes == "Im lặng. " + intention
+            # Path-only test double. No media is written or consumed.
+            return {"path": str(folder / "unused.png")}
+        assert seen == ["s1", "s2"] and scene == second and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
 @pytest.mark.parametrize("with_metadata", [False, True])
 def test_owner_editorial_without_product_advisory_preserves_optional_preview(tmp_path, monkeypatch, with_metadata):
     from ai_commerce.production_orchestration.contracts import LocalAuthorization

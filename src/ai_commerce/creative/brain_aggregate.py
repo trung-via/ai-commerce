@@ -129,6 +129,78 @@ def parse_aggregate_r3(raw, *, durable_r2_projection, **identity):
     return _parse_selected_spec(raw, r2, identity)
 
 
+def landmark_candidates(*, layout, detail, picked, direction):
+    """Map one visible slot in a contiguous detail back to a complete row.
+
+    Preserve repeated labels. None means an unreadable slot of known width,
+    never a deleted or inserted slot. Unknown direction permits either order.
+    Return possible zero-based indices, not proof of identity or legibility.
+    """
+    _need(type(layout) in (tuple, list) and type(detail) in (tuple, list)
+          and 0 < len(detail) <= len(layout) and type(picked) is int
+          and 0 <= picked < len(detail) and type(direction) is str
+          and direction in ("forward", "reverse", "unknown"), "invalid landmark view")
+
+    def label(value):
+        _need(type(value) is str and value == value.strip(), "invalid landmark label")
+        return unicodedata.normalize("NFC", require_text(value, "landmark"))
+
+    row = tuple(label(v) for v in layout)
+    view = tuple(None if v is None else label(v) for v in detail)
+    matches = set()
+    for step in {"forward": (1,), "reverse": (-1,), "unknown": (1, -1)}[direction]:
+        for left in range(len(row) - len(view) + 1):
+            first = left if step == 1 else left + len(view) - 1
+            if all(v is None or v == row[first + i * step] for i, v in enumerate(view)):
+                matches.add(first + picked * step)
+    return tuple(sorted(matches))
+
+
+def same_landmark_row(*, overview_key, detail_key):
+    """Compare independent row markers. No marker in the detail means unresolved."""
+    def normalize(key):
+        _need(type(key) is str and key == key.strip(), "invalid row key")
+        return unicodedata.normalize("NFC", require_text(key, "landmark row"))
+
+    expected = normalize(overview_key)
+    return detail_key is not None and expected == normalize(detail_key)
+
+
+def with_landmark_cut(critique, *, overview_id, detail_id, check_id, layout, intended,
+                      detail, picked, direction, overview_key, detail_key):
+    """Optional Q2 check for a straight cut to one of several similar objects.
+
+    Bind via SceneStudy.preflight. Supply the director's actual order and
+    blocking. The editorial callback still checks the card against the draft.
+    Require an independently visible row key in both views. A unique match
+    within the wrong row is still wrong. Do not use for skipped slots,
+    reordering, or a detail spanning multiple rows.
+    """
+    for name in (overview_id, detail_id, check_id):
+        require_text(name, "landmark reference")
+    _need(callable(critique) and overview_id != detail_id, "invalid landmark critique")
+    candidates = landmark_candidates(layout=layout, detail=detail, picked=picked, direction=direction)
+    _need(type(intended) is int and 0 <= intended < len(layout), "invalid landmark target")
+    same_row = same_landmark_row(overview_key=overview_key, detail_key=detail_key)
+    resolved = same_row and detail[picked] is not None and candidates == (intended,)
+
+    def review(spec):
+        if not resolved or type(spec) is not ProductionPackageSpec:
+            return None
+        if not any(a.scene_id == overview_id and b.scene_id == detail_id
+                   for a, b in zip(spec.scenes, spec.scenes[1:])):
+            return None
+        if not any(t.from_scene_id == overview_id and t.to_scene_id == detail_id
+                   and t.kind == "cut" for t in spec.transitions):
+            return None
+        if not any(q.target == f"scene:{detail_id}" and q.check_id == check_id
+                   and q.claim_authority == "HYPOTHESIS" for q in spec.qa_expectations):
+            return None
+        return critique(spec)
+
+    return review
+
+
 def _parse_selected_spec(raw, r2, identity):
     body = parse_brain_wire(raw, **{k: identity[k] for k in (
         "request_sha256", "reservation_id", "correlation_id",
