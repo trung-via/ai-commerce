@@ -60,4 +60,12 @@ Dải xanh đủ rộng từ f83, thiếu 11 quan sát dù đủ PTS. Biên vùn
 
 **Q5 sửa phép kiểm** — Dùng riêng R>200 nhận nhầm viền sáng f72 thành mép tay. Thêm chênh màu và thu vùng mốc. Đổi ngưỡng R ±10 lệch tối đa 2 px nhưng chuyển hàng lên 4 px lệch tới 23 px ở f192. Trung vị 11 hàng vẫn lệch tới 22 px. Không suy thời khắc chạm từ lát ngang. Kiểm phụ vùng x [530,578), y [680,800), R>235, G>165, ít nhất 12 pixel. G−B>55, 65 hoặc 75 đều bắt dấu vàng f88–96, 124–132, 160–168, 196–204 (tính cả hai đầu). Ngưỡng 90 chỉ còn f160, 105 mất hết. Dấu vàng là ký hiệu đồ họa. Bảng chạy cạnh ảnh chuột tĩnh không chứng minh thao tác tay, tiếp xúc vật lý hay bánh xe quay thật. Không sửa video.
 
+### Đối chứng mở rộng vùng đo, thay kết luận về thời điểm
+
+**Thất bại** — Ba ngưỡng cùng ra 36 khung vì đều nhìn vào một cửa quá thấp. Kiểm trực tiếp f76/77, 84, 96/97 và 192 cho thấy dấu vàng xuất hiện phía trên cửa. Do đó f88 là lúc lọt vào vùng đo cũ, không phải khởi đầu. Đồng thuận giữa các ngưỡng không loại được sai số chung do chọn vùng.
+
+**Sửa và đo lại** — Giữ x [530,578), mở y [550,850). Cùng tiêu chí màu và diện tích, cả ba ngưỡng 55/65/75 đều thấy 80 khung, thêm 44. Bốn khoảng nửa mở [77,97), [113,133), [149,169), [185,205) tại 24 fps, tương ứng 3,208–4,042 / 4,708–5,542 / 6,208–7,042 / 7,708–8,542 s. Vùng cũ báo trễ 11 khung (458 ms) mỗi lần. Kiểm trục y bằng direct_relative_track, lấy phần nguyên trung vị y dấu vàng trừ y đầu R>220 tại x=565 trong [550,600), mốc y=579 cố định. Ngưỡng 65 cho thay đổi 64, 65, 64, 64 px từ đầu tới cuối từng đoạn. Giữ 64 khung còn lại chưa có tọa độ. Không nối hai đoạn qua khoảng vắng.
+
+**Đổi kích thước** — Giải mã cùng tệp ở 360×640 với FFmpeg area, bilinear, lanczos. Dùng x [177,193), y [183,284), tối thiểu 2 pixel. Ngưỡng 55 và 65 khớp phân loại gốc trên 144/144 khung ở cả ba cách. Ngưỡng 75 với bilinear bỏ f114 và f123. Hai cách kia vẫn đủ. Đây là kiểm tính ổn định của bộ đo. Chưa thử trên mắt người. Nếu điểm vào lệch, kiểm cả chiều quét và biên của vật qua suốt động tác trước khi đề nghị dời điểm cắt.
+
 **Giới hạn** — Chưa có bản dựng hai brief, đánh giá độc lập hay Q6. Đề nghị người chấm độc lập xem ẩn nhãn ở cùng kích thước, trả lời vật nào đổi chỗ so với mốc nào và chỉ khung đầu đủ căn cứ, cho phép trả lời chưa rõ. Giữ ứng viên ngoài hướng dẫn phát hành đến khi có bằng chứng. Tiếp theo ưu tiên quảng cáo quốc tế khác Cog.
