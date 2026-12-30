@@ -200,6 +200,66 @@ def direct_a03_observation(record, raw):
     }
 
 
+def unmapped_caption_chars(text, *, mapped_codepoints):
+    """Optional Q2 check for one literal, single-line label in the chosen font.
+
+    Supply the effective set of Unicode codepoints with non-missing glyphs.
+    Check exactly what will be sent to the renderer. Coverage alone cannot
+    guarantee shaping, legibility or agreement with the delivered pixels.
+    """
+    _need(type(text) is str and text.strip() and len(text.splitlines()) == 1
+          and text == text.splitlines()[0] and type(mapped_codepoints) in (set, frozenset)
+          and all(type(n) is int and 0 <= n <= 0x10FFFF for n in mapped_codepoints),
+          "invalid caption coverage")
+    return tuple(dict.fromkeys(c for c in text if ord(c) not in mapped_codepoints))
+
+
+def caption_breaks(*, expected, start, stop, readings):
+    """Compare one required label or glyph over [start, stop) against intent.
+
+    Return (mismatching frames, unknown frames). An empty reading means observed
+    absence. None means uninspected or ambiguous. Preserve accents, punctuation,
+    spacing and case. Only canonical Unicode composition is interchangeable.
+    """
+    _need(type(expected) is str and expected.strip() and type(start) is int and type(stop) is int
+          and 0 <= start < stop and type(readings) in (tuple, list) and len(readings) == stop - start,
+          "invalid caption window")
+    target = unicodedata.normalize("NFC", expected)
+    wrong, unknown = [], []
+    for index, entry in enumerate(readings, start):
+        _need(type(entry) in (tuple, list) and len(entry) == 2 and type(entry[0]) is int
+              and entry[0] == index and (entry[1] is None or type(entry[1]) is str),
+              "invalid caption observation")
+        if entry[1] is None:
+            unknown.append(index)
+        elif unicodedata.normalize("NFC", entry[1]) != target:
+            wrong.append(index)
+    return tuple(wrong), tuple(unknown)
+
+
+def direct_caption_breaks(*, original, readiness, manifest, video_sha256, fps,
+                          outgoing, incoming, boundary, expected, start, stop, readings):
+    """Review a cue spanning two adjacent script segments in different scenes.
+
+    The caller supplies the intended cue, verifies PTS and reads the actual
+    pixels. Segment IDs bind the review to the edit, not to a text recognizer.
+    """
+    _need(all(type(n) is int for n in (start, boundary, stop, fps))
+          and 0 <= start < boundary < stop and fps > 0, "invalid caption boundary")
+    args = dict(original=original, readiness=readiness, manifest=manifest, video_sha256=video_sha256)
+    left, _, before, _ = direct_scene_at_frame(**args, frame_index=boundary - 1)
+    right, offset, after, _ = direct_scene_at_frame(**args, frame_index=boundary)
+    timeline = manifest["scene_timeline"]
+    _need(offset == 0 and right.order == left.order + 1
+          and manifest["video_verification"]["fps"] == fps
+          and timeline[left.order - 1]["start_frame"] <= start
+          and stop <= boundary + timeline[right.order - 1]["duration_frames"]
+          and type(outgoing) is str and type(incoming) is str and before and after
+          and before[-1].segment_id == outgoing and after[0].segment_id == incoming,
+          "caption window does not match script boundary")
+    return caption_breaks(expected=expected, start=start, stop=stop, readings=readings)
+
+
 def direct_a03_r2_record(record, observation_sha256, r2):
     return {
         "schema_version": DIRECT_R2_SCHEMA, "scope": "LOCAL_MARK_D_TRANSFER",
