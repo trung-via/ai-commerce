@@ -148,6 +148,136 @@ def test_foreign_predecessor_and_tampered_journal_fail_readback(direct, tmp_path
     assert snapshot() == prior
 
 
+def _check_delivered_lead_in(args, check_id):
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, direct_lead_in
+
+    lead = dict(args, scene_start=0, check_id=check_id,
+                fps=2, earliest=5, latest=6, setup=[True, False, None, True, True, True, False, False, False])
+    assert direct_lead_in(**lead) == (2, 4)
+    for change in ({"scene_start": 1}, {"fps": 24}, {"check_id": "missing"}, {"latest": 9},
+                   {"setup": [True] * 8}, {"video_sha256": "0" * 64}):
+        with pytest.raises(CreativeValidationError):
+            direct_lead_in(**{**lead, **change})
+
+
+def test_lead_in_uncertain_onset():
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, lead_in_bounds
+
+    plan = dict(setup=[True, True, None, True, False, True, True], scene_start=10,
+                earliest=13, latest=16)
+    # The break inside the range matters even though both endpoints can have context.
+    assert lead_in_bounds(**plan) == (0, 4)
+    assert lead_in_bounds(**{**plan, "earliest": 14, "latest": 14}) == (1, 4)
+    assert lead_in_bounds(**{**plan, "earliest": 10, "latest": 10}) == (0, 0)
+    for change in ({"earliest": 9}, {"latest": 17}, {"latest": 12}, {"scene_start": True},
+                   {"setup": [True] * 6 + [1]}, {"setup": []}, {"setup": "unknown"}):
+        with pytest.raises(CreativeValidationError):
+            lead_in_bounds(**{**plan, **change})
+
+
+@pytest.mark.parametrize("question,initial,cue,result,reaction,end,criterion", [
+    ("Chổi lớn đang quét gì?", "Đầu chổi sát một dải cát",
+     "Chổi kéo một đường trên cát", "Một đường cong hiện giữa hai viên sỏi",
+     "Nhấc chổi để lộ trọn khay trên bàn", "Vườn cát nhỏ gọn trong lòng bàn tay",
+     "Thấy mép khay và ngón giữ khay trước khi chổi kéo"),
+    ("Đèn soi đường cho ai?", "Luồng sáng hẹp trên nền tối",
+     "Tàu lăn ra theo đường ray sáng", "Đầu tàu nằm dưới đèn",
+     "Tàu dừng cạnh bút chì trên bàn", "Đầu tàu đồ chơi ngắn hơn bút chì",
+     "Thấy đường ray và bút chì trước khi tàu lăn"),
+])
+@pytest.mark.parametrize("reveal", [28, 29])
+def test_setup_lead_in(direct, tmp_path, reveal, question, initial, cue, result, reaction, end, criterion):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, lead_in_bounds
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-09.v1", question=question,
+                              fit_reason="Nhận ra tỉ lệ thật ngay trước động tác")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Cận chi tiết", "Từ chi tiết ra toàn cảnh")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["critique"][0]["text"] = "Cận lâu có thể làm mất mốc tỉ lệ"
+    body["r2"]["critique"][1]["text"] = "Mở sớm quá có thể làm lộ đáp án"
+    body["r2"]["select"]["rationale"] = "Cho động tác tự giải thích"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tự nhiên", lighting_direction="Hắt mềm",
+                physics_invariants=["Lùi dọc trục, không đổi phía"], temporal_invariants=["Giữ thứ tự hai cảnh"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((initial, cue, result), (result, reaction, end))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                 lighting="Hắt mềm", visual_style="Tự nhiên",
+                                 camera=dict(framing=("Cận tới f36", "Vật và mốc tỉ lệ")[i],
+                                             lens="50mm", movement=("Lùi máy rồi dừng", "Tĩnh")[i]))
+    plan["transitions"][0].update(kind="cut", notes="Giữ cùng phía và mốc tỉ lệ")
+    plan["script"][0]["delivery_notes"] = "Im lặng, mở khung đúng lúc bắt đầu động tác f36"
+    plan["script"][1]["delivery_notes"] = "Im lặng, giữ kết quả và mốc tỉ lệ"
+    plan["qa_expectations"][0].update(criterion="Thấy vật", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Hiểu tỉ lệ khi vật chuyển động"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["camera"]["framing"] = f"Thấy rõ mốc tỉ lệ từ f{reveal}"
+    plan["script"][0]["delivery_notes"] = f"Im lặng, rõ mốc từ f{reveal}, bắt đầu động tác f36"
+    plan["qa_expectations"][0].update(check_id="lead", criterion=criterion, claim_authority="HYPOTHESIS",
+                                      verification_method="24 fps, inspect s1 [28,36) continuously before action at f36")
+    notes = {"s1": criterion, "s2": reaction}
+
+    def critique(spec):
+        first, second = spec.scenes
+        if first.state_s1 != second.state_s0 or first.duration_seconds * 24 != 48:
+            return None
+        if first.camera.framing != f"Thấy rõ mốc tỉ lệ từ f{reveal}":
+            return None
+        # Planned visibility only. The eight-frame budget belongs to these two briefs.
+        setup = [i >= reveal for i in range(48)]
+        minimum, _ = lead_in_bounds(setup=setup, scene_start=0, earliest=36, latest=36)
+        return notes if minimum >= 8 else None
+
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1", critique=critique)
+    assert critique(old) is None and review(old) is None
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if reveal == 28 else None
+    assert review(current) == expected
+    first, second = current.scenes
+    assert critique(replace(current, scenes=(replace(first, duration_seconds=1.5), second))) is None
+    assert critique(replace(current, scenes=(first, replace(second, state_s0=initial)))) is None
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == expected
+
+    class InputObserved(Exception):
+        pass
+
+    def observe(scene, lines, note, folder):
+        assert scene == first and note == criterion
+        assert lines == tuple(s for s in current.script if s.scene_id == "s1")
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if reveal == 29:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
 def test_direct_own_completed_journal_tamper_rejects_no_mutation(direct, tmp_path, monkeypatch):
     owner, key, assets, grants = prepare(direct, tmp_path)
     result = run(owner, key, assets, grants)
@@ -474,6 +604,8 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
         shot, local_frame, lines, checks = direct_scene_at_frame(**args, frame_index=index)
         assert (shot.scene_id, local_frame) == (expected, offset)
         assert lines and all(line.scene_id == expected for line in lines)
+        if index == 0:
+            _check_delivered_lead_in(args, checks[0].check_id)
         if expected == "s1":
             assert checks and all(q.target == "scene:s1" and q.verification_status == "UNVERIFIED"
                                   for q in checks)
