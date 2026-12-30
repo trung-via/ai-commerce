@@ -177,6 +177,61 @@ def direct_a03_task_record(task, *, a10_request_sha256, a10_receipt_sha256=None,
     return {**body, "direct_binding_sha256": _hash(body)}
 
 
+def release_gaps(*, contact, result, touch, clear, hold, contact_kind):
+    """Audit one annotated beat, either planned or observed, at local frame offsets.
+
+    Label the source explicitly. True/False describe the contact cue and the intended end state separately.
+    None means unreadable. Require a clean setup, change under contact and
+    uninterrupted unsupported result through the declared inspection window.
+    Empty gaps only describe annotations, never causality or a quality verdict.
+    """
+    _need(contact_kind in ("physical", "graphic", "unknown"), "invalid release contact kind")
+    _need(all(type(track) in (list, tuple) for track in (contact, result))
+          and len(contact) == len(result)
+          and all(v is None or type(v) is bool for track in (contact, result) for v in track)
+          and all(type(i) is int for i in (touch, clear, hold))
+          and 0 < touch < clear and 0 < hold <= len(contact) - clear,
+          "invalid release annotations")
+    stop = clear + hold
+    checks = {
+        "setup": all(v is False for track in (contact, result) for v in track[:touch]),
+        "contact": contact_kind == "physical" and all(v is True for v in contact[touch:clear]),
+        "acquired": result[clear - 1] is True,
+        "clear": all(v is False for v in contact[clear:stop]),
+        "retained": all(v is True for v in result[clear:stop]),
+    }
+    return tuple(label for label, visible in checks.items() if not visible)
+
+
+def with_release_check(critique, *, scene_id, check_id, fps, contact, result, touch, clear, hold, contact_kind):
+    """Optional Q2 for an uncut release. Bind with SceneStudy.preflight.
+
+    Supply a whole scene at the intended integral frame rate. Editorial
+    review still checks the annotations against the script and blocking.
+    """
+    from fractions import Fraction
+
+    require_text(scene_id, "release scene")
+    require_text(check_id, "release check")
+    _need(callable(critique) and type(fps) is int and fps > 0, "invalid release review")
+    gaps = release_gaps(contact=contact, result=result, touch=touch, clear=clear, hold=hold,
+                        contact_kind=contact_kind)
+    frames = len(contact)
+
+    def review(spec):
+        if gaps or type(spec) is not ProductionPackageSpec:
+            return None
+        if not any(s.scene_id == scene_id and Fraction(str(s.duration_seconds)) * fps == frames for s in spec.scenes):
+            return None
+        if not any(q.target == f"scene:{scene_id}" and q.check_id == check_id
+                   and q.claim_authority == "HYPOTHESIS" and q.verification_status == "UNVERIFIED"
+                   for q in spec.qa_expectations):
+            return None
+        return critique(spec)
+
+    return review
+
+
 def direct_a03_inputs(record):
     """The pure parser expects the old aggregate wire field names, not native proof."""
     task = record["request"]
