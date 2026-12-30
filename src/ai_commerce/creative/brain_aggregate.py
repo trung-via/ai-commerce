@@ -121,6 +121,63 @@ def parse_aggregate_r2(raw, *, request_sha256, reservation_id, correlation_id,
                           tuple(body["skills_applied"]))
 
 
+def target_visits(*, start, stop, offsets, tolerance, direction):
+    """Partition one shot by signed distance from a target along a chosen axis.
+
+    Use one integer subject-minus-target offset per frame (planned or measured
+    in the same units), None if obscured. Supply the initial travel direction.
+    Within the inclusive band is proximity in projection, never proof of touch.
+    For direct review verify the scene, PTS and landmarks before calling.
+    """
+    _need(all(type(v) is int for v in (start, stop, tolerance, direction))
+          and 0 <= start < stop and tolerance >= 0 and direction in (-1, 1)
+          and type(offsets) in (tuple, list) and len(offsets) == stop - start,
+          "invalid target track")
+    visits = []
+    for frame, distance in enumerate(offsets, start):
+        _need(distance is None or type(distance) is int, "invalid target distance")
+        if distance is None:
+            side = "unknown"
+        elif abs(distance) <= tolerance:
+            side = "within"
+        else:
+            side = "past" if distance * direction > 0 else "before"
+        if not visits or visits[-1][0] != side:
+            visits.append((side, frame, frame + 1))
+        else:
+            visits[-1] = (side, visits[-1][1], frame + 1)
+    return tuple(visits)
+
+
+def overshoot_return(*, start, stop, offsets, tolerance, direction, minimum_past, minimum_end,
+                     maximum_end_span=None):
+    """Optional Q2/Q4 witness for a single clear overrun and return to the band.
+
+    Require a visible start on the approach side, exactly one uninterrupted
+    excursion beyond, then a terminal hold. A transit through the band before
+    the excursion may be too fast to sample. Optionally bound peak-to-peak drift
+    over the last minimum_end frames. Return half-open past and in-band intervals or
+    None for insufficient evidence. This neither tests velocity nor grades a shot.
+    """
+    _need(all(type(v) is int and v > 0 for v in (minimum_past, minimum_end)),
+          "invalid target holds")
+    _need(maximum_end_span is None or (type(maximum_end_span) is int and maximum_end_span >= 0),
+          "invalid end span")
+    visits = target_visits(start=start, stop=stop, offsets=offsets, tolerance=tolerance,
+                           direction=direction)
+    sides = tuple(v[0] for v in visits)
+    if sides not in (("before", "past", "within"), ("before", "within", "past", "within")):
+        return None
+    _, beyond, back = visits[-2]
+    if back - beyond < minimum_past or stop - back < minimum_end:
+        return None
+    if maximum_end_span is not None:
+        tail = offsets[-minimum_end:]
+        if max(tail) - min(tail) > maximum_end_span:
+            return None
+    return (beyond, back), (back, stop)
+
+
 def parse_aggregate_r3(raw, *, durable_r2_projection, **identity):
     """Rebuild the logical R2 pin; the owner must independently read it from durable custody."""
     r2 = parse_aggregate_r2(raw, **identity)
