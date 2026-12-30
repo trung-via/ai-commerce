@@ -186,6 +186,36 @@ def direct_a03_inputs(record):
                 authorized_source_refs=task["evidence_refs"], concept_count=task["bounds"]["concept_count"])
 
 
+def direct_relative_track(*, original, readiness, manifest, video_sha256,
+                          scene_start, check_id, axis, samples):
+    """Return signed subject minus anchor pixels, or None, in presentation order.
+
+    Supply one (absolute frame, subject coordinate, anchor coordinate) per frame
+    of the scene after checking PTS. Use native pixels, same axis and landmarks
+    throughout. Mark occlusions with None. Cancels common translation only.
+    No tracking, identity, physical contact or motion verdict is inferred.
+    """
+    scene, offset, _, checks = direct_scene_at_frame(
+        original=original, readiness=readiness, manifest=manifest,
+        video_sha256=video_sha256, frame_index=scene_start)
+    _need(offset == 0 and type(check_id) is str and any(q.check_id == check_id for q in checks),
+          "relative track needs scene start and matching QA")
+    _need(type(axis) is str and axis in ("x", "y"), "invalid track axis")
+    extent = manifest["video_verification"].get("width" if axis == "x" else "height")
+    count = manifest["scene_timeline"][scene.order - 1]["duration_frames"]
+    _need(type(extent) is int and extent > 0 and type(samples) in (list, tuple)
+          and len(samples) == count, "invalid track dimensions")
+    offsets = []
+    for expected, row in enumerate(samples, scene_start):
+        _need(type(row) in (list, tuple) and len(row) == 3, "invalid track sample")
+        frame, subject, anchor = row
+        _need(type(frame) is int and frame == expected, "track frame mismatch")
+        _need(all(p is None or (type(p) is int and 0 <= p < extent) for p in (subject, anchor)),
+              "invalid landmark coordinate")
+        offsets.append(None if subject is None or anchor is None else subject - anchor)
+    return tuple(offsets)
+
+
 def direct_a03_observation(record, raw):
     inputs = direct_a03_inputs(record)
     # Check the binding before occupying the original-response slot. Malformed

@@ -78,6 +78,94 @@ def test_direct_three_edges_forward_exact_receipts_and_no_replay(direct, tmp_pat
     assert rows(owner) == before
 
 
+@pytest.mark.parametrize("question,initial,cue,result,reaction,end,criterion", [
+    ("Kẹp có trượt không?", "Kẹp giấy sát vạch mực trên bìa",
+     "Trượt bìa sang trái, kẹp vẫn sát vạch", "Bìa lệch trái, kẹp sát vạch",
+     "Trượt bìa về vị trí đầu", "Kẹp vẫn sát vạch mực", "Kiểm khe giữa kẹp và vạch trên bìa"),
+    ("Ngăn có mở không?", "Mép ngăn kéo ngang chấm đỏ trên thân tủ",
+     "Đẩy xe tủ sang trái, ngăn trượt hé sang phải", "Mép ngăn cách chấm đỏ",
+     "Dừng xe và khép ngăn", "Xe đứng yên, mép ngăn lại ngang chấm đỏ", "Kiểm mép ngăn so với chấm trên thân tủ"),
+])
+def test_relative_landmark_delivery(direct, tmp_path, question, initial, cue, result, reaction, end, criterion):
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-08.v1", question=question,
+                              fit_reason="Cần tách chuyển động chung và dịch chuyển tương đối")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Cận vật", "Khung so sánh")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["select"]["rationale"] = "Nhấn vào vật"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tự nhiên", lighting_direction="Hắt mềm",
+                physics_invariants=["Trục máy cố định"], temporal_invariants=["Giữ thứ tự hai cảnh"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((initial, cue, result), (result, reaction, end))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                 lighting="Hắt mềm", visual_style="Tự nhiên",
+                                 camera=dict(framing=("Cận vật, ngoài mốc", "Vật và mốc")[i],
+                                             lens="50mm", movement="tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ cùng phía")
+    plan["script"][0]["delivery_notes"] = "Im lặng, chỉ thấy vật"
+    plan["script"][1]["delivery_notes"] = "Im lặng, khe trở về mức ban đầu"
+    plan["qa_expectations"][0].update(criterion="Thấy vật", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Chỉ nhìn vật"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["camera"]["framing"] = "Giữ vật và mốc cùng mặt phẳng trong khung"
+    plan["script"][0]["delivery_notes"] = "Im lặng, giữ cả mốc và vật từ f0 đến hết f47"
+    plan["qa_expectations"][0].update(check_id="separation", criterion=criterion, claim_authority="HYPOTHESIS",
+                                      verification_method="24 fps, compare both x positions throughout s1 [0,48)")
+    notes = {"s1": criterion, "s2": reaction}
+
+    def critique(spec):
+        first, second = spec.scenes
+        if first.state_s1 != second.state_s0 or first.duration_seconds * 24 != 48:
+            return None
+        if first.camera.framing != "Giữ vật và mốc cùng mặt phẳng trong khung":
+            return None
+        return notes
+
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1", critique=critique)
+    assert critique(old) is None and review(old) is None
+    current = ProductionPackageSpec.from_dict(plan)
+    assert review(current) == notes
+    first, second = current.scenes
+    assert critique(replace(current, scenes=(replace(first, duration_seconds=1.5), second))) is None
+    assert critique(replace(current, scenes=(first, replace(second, state_s0=initial)))) is None
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == notes
+
+    class InputObserved(Exception):
+        pass
+
+    def observe(scene, lines, note, folder):
+        assert scene == first and note == criterion
+        assert lines == tuple(s for s in current.script if s.scene_id == "s1")
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
 def test_direct_stale_grant_no_new_rows(direct, tmp_path):
     owner, key, assets, grants = prepare(direct, tmp_path)
     before = rows(owner)
@@ -470,6 +558,24 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
     args = dict(original=(tmp_path / "creative-transfer.json").read_bytes(),
                 readiness=readiness, manifest=manifest,
                 video_sha256=sha256_bytes((root / "video.mp4").read_bytes()))
+    from ai_commerce.creative.brain_aggregate import direct_relative_track
+
+    track = dict(args, scene_start=0, check_id=direct_scene_at_frame(**args, frame_index=0)[3][0].check_id,
+                 axis="x", samples=[(i, 12 + i, 15 + i) for i in range(9)])
+    assert direct_relative_track(**track) == (-3,) * 9
+    tail = track["samples"][3:]
+    partial = [(0, None, 10), (1, 10, None), (2, 63, 0)] + tail
+    assert direct_relative_track(**{**track, "samples": partial}) == (None, None, 63) + (-3,) * 6
+    vertical = [(i, 95, 0) for i in range(9)]
+    assert direct_relative_track(**{**track, "samples": vertical, "axis": "y"}) == (95,) * 9
+    for change in ({"scene_start": 1}, {"check_id": "missing"}, {"axis": "z"}, {"samples": tail},
+                   {"samples": vertical}, {"video_sha256": "0" * 64}):
+        with pytest.raises(CreativeValidationError):
+            direct_relative_track(**{**track, **change})
+    for bad in ((False, 0, 0), (1, 1, 1), (0, True, 1), (0, None, -1), (0, 64, 0), (0, 0)):
+        with pytest.raises(CreativeValidationError):
+            direct_relative_track(**{**track, "samples": [bad] + track["samples"][1:]})
+
     for index, expected, offset in ((0, "s1", 0), (8, "s1", 8), (9, "s2", 0), (20, "s2", 11)):
         shot, local_frame, lines, checks = direct_scene_at_frame(**args, frame_index=index)
         assert (shot.scene_id, local_frame) == (expected, offset)
