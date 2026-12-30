@@ -218,6 +218,69 @@ def direct_a03_r2_record(record, observation_sha256, r2):
     }
 
 
+def activity_contrast(*, start, pivot, stop, changes):
+    """Bound the increase in activity across two spans of one shot.
+
+    Compare the fractions of adjacent pairs showing a specified change,
+    not speed, salience or reaction. Supply (destination frame, bool/None)
+    for every edge inside [start, stop). Mark unreadable pairs None.
+    The transition into pivot belongs to neither interior. Return its
+    observation separately so a cut alone cannot stand for sustained action.
+    """
+    from fractions import Fraction
+
+    _need(all(type(f) is int for f in (start, pivot, stop)) and start >= 0
+          and pivot - start >= 2 and stop - pivot >= 2, "invalid activity spans")
+    _need(type(changes) in (tuple, list) and len(changes) == stop - start - 1,
+          "incomplete activity edges")
+    for frame, pair in enumerate(changes, start + 1):
+        _need(type(pair) in (tuple, list) and len(pair) == 2 and type(pair[0]) is int
+              and pair[0] == frame and (pair[1] is None or type(pair[1]) is bool),
+              "invalid activity edge")
+
+    def bounds(edges):
+        low = Fraction(sum(value is True for _, value in edges), len(edges))
+        high = 1 - Fraction(sum(value is False for _, value in edges), len(edges))
+        return low, high
+
+    split = pivot - start - 1
+    before = bounds(changes[:split])
+    after = bounds(changes[split + 1:])
+    return after[0] - before[1], after[1] - before[0], changes[split][1]
+
+
+def with_still_start(critique, *, scene_id, check_id, fps, pivot, changes, minimum_gain):
+    """Optional Q2 callback for a shot planned to start moving at pivot.
+
+    Use with SceneStudy.preflight for the exact draft and the same fps at
+    build time. Supply local edges for the complete scene and an explicit
+    Fraction threshold. A cut, camera move or overlay is not subject motion.
+    """
+    from fractions import Fraction
+
+    require_text(scene_id, "activity scene")
+    require_text(check_id, "activity check")
+    _need(callable(critique) and type(fps) is int and fps > 0
+          and type(minimum_gain) is Fraction and 0 < minimum_gain <= 1
+          and type(changes) in (tuple, list), "invalid still start plan")
+    frames = len(changes) + 1
+    low, _, entry = activity_contrast(start=0, pivot=pivot, stop=frames, changes=changes)
+    ready = (entry is True and low >= minimum_gain
+             and all(value is False for _, value in changes[:pivot - 1]))
+
+    def review(spec):
+        if not ready or type(spec) is not ProductionPackageSpec:
+            return None
+        shot = next((s for s in spec.scenes if s.scene_id == scene_id), None)
+        if shot is None or Fraction(str(shot.duration_seconds)) * fps != frames:
+            return None
+        if not any(q.target == f"scene:{scene_id}" and q.check_id == check_id for q in spec.qa_expectations):
+            return None
+        return critique(spec)
+
+    return review
+
+
 def direct_a03_r3_records(record, observation_sha256, r2_sha256, parsed_r3):
     package, selected, section_sha, evidence, hypotheses = parsed_r3
     common = {
