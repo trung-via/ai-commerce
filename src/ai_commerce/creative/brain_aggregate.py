@@ -45,6 +45,82 @@ class A03AggregateR2:
     skills_self_report: tuple[str, ...] = ()
 
 
+def cue_visibility_gaps(*, start, stop, alternatives, observations):
+    """Find hidden and unresolved frames for ONE editorial question on [start, stop).
+
+    Each alternative lists cues that must be visible together in the same frame.
+    Only the director chooses interchangeable groups. For a unique proof point,
+    supply a single group. A visible symbol cannot substitute for an obscured
+    action unless the question itself asks about the symbol.
+
+    Supply dense (absolute frame, cue -> True/False/None) observations from the
+    shot card or verified footage. None means unassessed. Returns two tuples
+    of absolute frames, not an assertion that an event occurred or was understood.
+    """
+    _need(type(start) is int and type(stop) is int and 0 <= start < stop
+          and type(observations) in (list, tuple) and len(observations) == stop - start
+          and type(alternatives) in (list, tuple) and alternatives, "invalid visibility window")
+    groups = []
+    for group in alternatives:
+        names = text_tuple(group, "cue identifiers")
+        _need(names and all(type(name) is str and name == name.strip() for name in names)
+              and len(set(names)) == len(names), "invalid cue group")
+        groups.append(frozenset(names))
+    required = set().union(*groups)
+    hidden, unresolved = [], []
+    for index, row in enumerate(observations, start):
+        _need(type(row) in (list, tuple) and len(row) == 2 and type(row[0]) is int and row[0] == index
+              and type(row[1]) is dict and required <= row[1].keys()
+              and all(v is None or type(v) is bool for v in row[1].values()), "invalid cue observation")
+        cues = row[1]
+        if any(all(cues[k] is True for k in group) for group in groups):
+            continue
+        if all(any(cues[k] is False for k in group) for group in groups):
+            hidden.append(index)
+        else:
+            unresolved.append(index)
+    return tuple(hidden), tuple(unresolved)
+
+
+def with_cue_visibility(critique, *, scene_id, check_id, fps, phases, observations):
+    """Optional SceneStudy critique for one whole, zero-based shot card.
+
+    Phases are (exclusive local end frame, allowed cue groups), starting at
+    frame zero. Compile the proposed coverage now so later list mutation
+    cannot change the review. Bind the result via SceneStudy.preflight and
+    pass the same fps to the lifecycle. No output or viewer claim is made.
+    """
+    from fractions import Fraction
+
+    require_text(scene_id, "visibility scene")
+    require_text(check_id, "visibility check")
+    _need(callable(critique) and type(fps) is int and fps > 0 and type(phases) in (tuple, list)
+          and phases and type(observations) in (tuple, list), "invalid visibility plan")
+    start, clear = 0, True
+    for phase in phases:
+        _need(type(phase) in (tuple, list) and len(phase) == 2 and type(phase[0]) is int
+              and start < phase[0] <= len(observations), "invalid visibility phase")
+        stop, groups = phase
+        hidden, unknown = cue_visibility_gaps(start=start, stop=stop, alternatives=groups,
+                                             observations=observations[start:stop])
+        if hidden or unknown:
+            clear = False
+        start = stop
+    _need(start == len(observations), "incomplete visibility plan")
+
+    def review(spec):
+        if not clear or type(spec) is not ProductionPackageSpec:
+            return None
+        scene = next((s for s in spec.scenes if s.scene_id == scene_id), None)
+        if scene is None or Fraction(str(scene.duration_seconds)) * fps != start:
+            return None
+        if not any(q.target == f"scene:{scene_id}" and q.check_id == check_id for q in spec.qa_expectations):
+            return None
+        return critique(spec)
+
+    return review
+
+
 def parse_brain_wire(raw, *, request_sha256, reservation_id, correlation_id):
     """Verify exact original body bytes extracted from a single fenced Dot answer."""
     require_digest(request_sha256)

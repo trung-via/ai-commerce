@@ -107,6 +107,149 @@ def test_direct_reserved_failure_stays_unknown_and_no_replay(direct, tmp_path, m
     assert calls == [1] and rows(owner) == before
 
 
+def test_visibility_group_evidence():
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, cue_visibility_gaps
+
+    args = dict(start=40, stop=44, alternatives=[("eyes", "partner"), ("mouth", "partner")],
+                observations=[(40, dict(eyes=True, partner=True, mouth=None)),
+                              (41, dict(eyes=None, partner=False, mouth=True)),
+                              (42, dict(eyes=False, partner=True, mouth=None)),
+                              (43, dict(eyes=None, partner=True, mouth=True))])
+    assert cue_visibility_gaps(**args) == ((41,), (42,))
+    assert cue_visibility_gaps(**dict(args, alternatives=[("mouth",)])) == ((), (40, 42))
+    for bad in ([], [()], [("eyes", "eyes")], [(" mouth",)], [("missing",)], ["mouth"]):
+        with pytest.raises(CreativeValidationError):
+            cue_visibility_gaps(**dict(args, alternatives=bad))
+    obs = args["observations"]
+    for bad in (obs[:-1], obs[::-1], obs[:3] + [(43, dict(eyes=True, partner=1, mouth=None))]):
+        with pytest.raises(CreativeValidationError):
+            cue_visibility_gaps(**dict(args, observations=bad))
+
+
+@pytest.mark.parametrize("question,initial,original,revision,result,reaction,end,primary,backup,anchor", [
+    ("Khách đổi nét mặt thế nào trước họa sĩ?", "Khách cầm tấm ký họa dưới cằm",
+     "Khách nâng tranh che cả mặt rồi hạ", "Khách nâng tranh ngang mũi, mắt nheo rồi hạ tranh lộ nụ cười",
+     "Khách cười nhìn họa sĩ, tranh ngang ngực", "Họa sĩ cúi chào", "Hai người cùng nhìn tranh",
+     "miệng", "mắt", "họa sĩ"),
+    ("Có thấy miếng mút phồng lại sau khi nhả?", "Tay ở trên miếng mút cạnh thước",
+     "Bàn tay che mút khi ấn rồi rút", "Ấn mút, giữ gương bên hông trong hình rồi rút tay để lộ mút nở",
+     "Mút đã nở cạnh thước", "Nhấc mút khỏi bàn", "Miếng mút trong tay",
+     "mép trực diện", "mép trong gương", "thước"),
+])
+@pytest.mark.parametrize("fault", ["none", "gap", "unknown", "split", "masked_end"])
+def test_cue_visibility_delivery(direct, tmp_path, fault, question, initial, original, revision,
+                                 result, reaction, end, primary, backup, anchor):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, with_cue_visibility
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-12.v1", question=question,
+                              fit_reason=f"Khi khuất {primary}, giữ {backup} cùng {anchor}")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Cắt sang kết quả", "Giữ chung trong hình")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["critique"][0]["text"] = "Dễ mất diễn biến"
+    body["r2"]["critique"][1]["text"] = "Có thể bị che"
+    body["r2"]["select"]["rationale"] = "Một góc máy theo tay"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Quan sát", lighting_direction="Hắt mềm",
+                physics_invariants=["Hướng sáng cố định"], temporal_invariants=["Tay hạ hoặc rút trước khi cắt"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((initial, original, result), (result, reaction, end))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                 lighting="Hắt mềm", visual_style="Quan sát",
+                                 camera=dict(framing=("Cận tay", "Trung cảnh")[i], lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ trục")
+    for line in plan["script"]:
+        line["delivery_notes"] = "Im lặng, theo tay"
+    plan["qa_expectations"][0].update(criterion="Thấy tay", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Theo tay"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["action"] = revision
+    plan["scenes"][0]["camera"]["framing"] = f"Thấy {anchor}, {primary} và {backup}"
+    # Pre-render blocking notes and observations share the same proposed exceptions.
+    changes = {"none": [], "gap": [(12, backup, False)], "unknown": [(18, backup, None)],
+               "split": [(20, anchor, False), (21, backup, False)],
+               "masked_end": [(28, primary, False)]}[fault]
+    cue = (f"Im lặng. Giữ {anchor} và {backup}. Chỉ che {primary} ở [12,28). "
+           f"Ngoại lệ theo khung (thấy, khuất, chưa rõ ứng với True, False, None) {changes}")
+    plan["script"][0]["delivery_notes"] = cue
+    criterion = f"Giữ {anchor} cùng ít nhất một dấu ({primary}, {backup}), cuối cảnh giữ {primary} cùng {anchor}"
+    plan["qa_expectations"].append(dict(check_id="visible1", target="scene:s1", criterion=criterion,
+        verification_method="24 fps, alternative [0,28), direct [28,48), inspect same frame",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": criterion, "s2": "Kiểm liên tục sau cắt"}
+
+    def critique(spec):
+        first, second = spec.scenes
+        if (first.state_s1 != second.state_s0 or first.duration_seconds * 24 != 48
+                or spec.script[0].delivery_notes != cue):
+            return None
+        return notes
+
+    rows = [(i, {primary: not 12 <= i < 28, backup: True, anchor: True}) for i in range(48)]
+    for index, label, visible in changes:
+        rows[index][1][label] = visible
+    phases = [(28, [(primary, anchor), (backup, anchor)]), (48, [(primary, anchor)])]
+    card = dict(scene_id="s1", check_id="visible1", fps=24, phases=phases, observations=rows)
+    guarded = with_cue_visibility(critique, **card)
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1", critique=guarded)
+    assert critique(old) is None and review(old) is None
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if fault == "none" else None
+    assert critique(current) == notes and review(current) == expected
+    if fault == "none":
+        from ai_commerce.creative.brain_aggregate import CreativeValidationError
+
+        for change in (dict(check_id="absent"), dict(scene_id="s2"), dict(fps=25)):
+            assert with_cue_visibility(critique, **dict(card, **change))(current) is None
+        for bad in ([], phases[:1], phases[::-1], phases + [phases[1]]):
+            with pytest.raises(CreativeValidationError):
+                with_cue_visibility(critique, **dict(card, phases=bad))
+        rows[28][1][primary] = False
+        assert with_cue_visibility(critique, **card)(current) is None
+        assert review(current) == notes
+        rows[28][1][primary] = True
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == expected
+
+    class InputObserved(Exception):
+        pass
+
+    def observe(scene, lines, note, folder):
+        assert scene == first and note == criterion and lines[0].delivery_notes == cue
+        assert lines == tuple(s for s in current.script if s.scene_id == "s1")
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if fault != "none":
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
 def test_foreign_predecessor_and_tampered_journal_fail_readback(direct, tmp_path, monkeypatch):
     owner, key, assets, grants = prepare(direct, tmp_path)
     result = run(owner, key, assets, grants)
