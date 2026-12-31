@@ -52,3 +52,18 @@ Q4 khi có phim mới cần khớp hash và PTS, đọc từng khung [64,80) cù
 Q5 chỉ thử sai số tọa độ trên 121 khung đo được f95–215. Chia năm dải rộng 174 px từ x135. Dịch −12…12 px, đổi cỡ −4…4% quanh x540, bước nguyên, làm tròn. 175/225 cấu hình đổi nhãn dải tâm cột H, chuẩn hóa lại theo mép 57 và 1023 còn 0. Thêm lệch ±8 px trước phép trên, giảm tuyến tính về 0 ở bán kính 120 quanh x831. Hai mép và mốc giữa 597 bỏ lọt 225 lượt khung sai. So dải H với dải tâm chữ G cộng 175,5 px bắt đủ 225. Ngưỡng chênh khoảng cách trên 3 px còn báo nhầm 8.360 lượt khung đúng.
 
 Thử làm lệch đồng thời quanh 831 và 657, lấy khoảng cách tới tâm gần hơn, bán kính 45. So G bỏ lọt 225/450 lượt khung sai. Dùng tâm thanh cuộn b sau chuẩn hóa, dự báo xH = 918 − 522 × (b − 449)/340,5 từ f97 và f215, thấy bất đồng ở cả 450, không báo dư trong phép thử này. Thanh cuộn lấy trung vị tâm vùng đỏ dưới ngưỡng 105/130/155 trên x152…975 tại y1596/1598/1599. Các chuyển động liên quan nhau và hiệu chuẩn trên cùng clip. Nếu thanh cuộn trễ hay cũng bị lệch, cần dừng kết luận. Đây là thử nhiễu số, không phải 450 lỗi của video hoặc chứng cứ tay người.
+
+## Đọc lại gói và thử giới hạn
+
+Thử riêng với sidecar tạm trong thư mục cô lập, hai request fixture gắn brief_id và brief_sha256 riêng theo vật nên hash khác bảng parser. Không dùng danh tính, lượt chạy hay biên nhận sản xuất. Dùng direct_a03_task_record, direct_a03_observation, direct_a03_r2_record và direct_a03_r3_records tạo dữ liệu kiểm thử từ wire. Đọc bằng inspect_a03_direct_production_package của media/generation.py. Dưới đây là tiền tố SHA-256 của hai B có ghi chú qua Q2.
+
+| Brief | A → B | R2 | Gói | ID readiness sau tiền tố |
+|---|---|---|---|---|
+| Kẹp | 8eab84426161 → b5492c267fc8 | ce612aebfb3a | a84946711f84 | 2572bd84d418 |
+| Thẻ | 881320a6217e → 09cfd7bc9cb8 | a5170adb192c | 673cf3567f17 | f8e7046b80bb |
+
+Cả 26 gói đọc lại đúng, a04_invoked=false. Chỉ hai gói giữ ghi chú Q2 qua spec đọc lại. Cả hai giữ thời điểm s2 f48 và nội dung seg2. Thay spec B bằng A rồi tính lại digest của gói, giữ nguyên R2/R3, cả 26 lần đọc biến thể đều trả A04_DIRECT_PACKAGE_MISMATCH. Không diễn giải SOURCE_HANDOFF_VERIFIED là duyệt sáng tạo. Đây là phép thử reader riêng, cần phân biệt với CI chạy cả owner.
+
+**Thử phá đối chứng.** Cho tín hiệu thanh cuộn đi trước một khung trên toàn chuỗi trong 450 cấu hình lệch kép. Chỉ dùng thanh cuộn bỏ sót cả 450 lượt khung sai và báo nhầm 900. Nếu trễ một khung thì báo nhầm 1.350. Thử chọn dịch nguyên từ −2 đến +2 theo trung bình sai lệch tuyệt đối giữa xH dự báo và tâm G + 175,5 trên f98–119. Kiểm f120–213. Với mỗi độ trễ cố định trong năm giá trị, chọn đúng ở cả 450 cấu hình và hết nhầm. Khi chỉ đi trước một khung trong f120–124, ước lượng vẫn là 0, bỏ lọt 225 và báo nhầm 225. Không lấy đồng bộ toàn đoạn làm bằng chứng tại một chuyển động ngắn. Chỉ mô phỏng trên chuỗi số, không có bằng chứng video gốc bị trễ.
+
+**Tương thích.** Thử ghép từng tệp trên bản sao cục bộ của main 9341afed. Trong các PR 2793–2795, 2797–2809, 2811, 2815, 2818, 2819, có 19 bản thay đổi brain_aggregate.py và 17 bản thay đổi test_direct_local_lifecycle.py. Lần đầu xung đột với phần test cuối tệp của 2794. Chuyển nguyên khối kiểm thử lên trước test_direct_stale_grant_no_new_rows. Ghép lại hai tệp không còn xung đột văn bản, biên dịch được, không trùng tên định nghĩa cấp module. Thử lại 26 gói với module creative ghép cục bộ cho cùng kết quả. Không kiểm toàn bộ cây ghép hay quy trình release. Không merge.
