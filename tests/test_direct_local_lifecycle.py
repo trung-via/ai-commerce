@@ -87,6 +87,190 @@ def test_direct_stale_grant_no_new_rows(direct, tmp_path):
     assert rows(owner) == before
 
 
+@pytest.mark.parametrize("objects,stage,move", [
+    ("thẻ màu", "bảng từ", "trượt trên bốn hàng"),
+    ("đèn đọc", "bàn dài", "xoay bốn cần đèn cho vệt sáng dịch ngang"),
+])
+@pytest.mark.parametrize("mode", ["clear", "cluster", "ambiguous", "edge", "flash", "sweep",
+                                  "missing", "clone", "new", "early", "clock", "crop",
+                                  "stale", "caption", "veto", "other_note", "drift", "narrow", "swapped"])
+def test_spread_delivery(direct, tmp_path, objects, stage, move, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, SpreadPlan
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    subject = "tâm thẻ" if objects == "thẻ màu" else "tâm sáng"
+    question = f"Trên {stage}, bốn {subject} có cùng lúc chiếm nhiều dải hơn lúc đầu không?"
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-21.v1", question=question,
+                              fit_reason="Cần thấy độ phân bố đổi với cùng số vật")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Tăng số vật", "Giữ số vật và đổi phân bố")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Đổi cả số lượng"
+    body["r2"]["critique"][1]["text"] = "Cần phân biệt quét qua với cùng xuất hiện"
+    body["r2"]["select"]["rationale"] = "Ưu tiên chuyển động đồng loạt"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tối giản", lighting_direction="Hắt mềm",
+                physics_invariants=["Giữ bốn hàng, không che nhau"],
+                temporal_invariants=["Máy khóa và vạch nền cố định"], creative_freedoms=["Màu nền"])
+    intention = f"Cho thấy bốn {objects} trên {stage}, bốn hàng A, B, C, D từ trên xuống"
+    start = f"Bốn {subject} nằm ở dải giữa"
+    action = f"{move.capitalize()}, tách bốn {subject} A, B, C, D lần lượt sang các dải 1, 2, 4, 5"
+    criterion = f"Đếm dải theo từng khung với bốn {subject}, không cộng dồn theo thời gian"
+    for i, (x, y, z) in enumerate(((stage, intention, start),
+                                   (start, f"{move.capitalize()} cùng chiều", "Cùng nằm trong dải phải"))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=x, action=y, state_s1=z,
+                                lighting="Hắt mềm", visual_style="Tối giản",
+                                camera=dict(framing="Đủ năm dải và bốn hàng", lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ nguyên vạch và hàng")
+    plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
+    plan["script"][1]["delivery_notes"] = "Im lặng. Cả nhóm sang phải"
+    plan["qa_expectations"][0].update(criterion=intention, target="scene:s1", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Cùng sang phải"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    names = ("A", "B", "C", "D")
+    card = SpreadPlan(names, 5, 1, 3, 8, 48, 24)
+    output_fps = 30 if mode == "clock" else 24
+
+    def row(*zones):
+        return tuple((key, z, z) for key, z in zip(names, zones))
+
+    opening = row(3, 3, 3, 3)
+    closing = row(1, 2, 4, 5)
+    frames = [opening] * 8 + [row(2, 3, 3, 4)] * 16 + [row(1, 2, 3, 5)] * 16 + [closing] * 8
+    if mode == "cluster":
+        frames[-8:] = [row(5, 5, 5, 5)] * 8
+    elif mode == "ambiguous":
+        frames[-1] = (("A", 1, 2), ("B", 2, 2), ("C", 4, 4), ("D", 4, 5))
+    elif mode == "edge":
+        frames[40] = row(1, 1, 5, 5)
+    elif mode == "flash":
+        frames[40:47] = [opening] * 7
+    elif mode == "sweep":
+        frames[-8:] = [row(z, z, z, z) for z in (1, 2, 3, 4, 5, 4, 3, 2)]
+    elif mode == "missing":
+        frames[22] = frames[22][:-1]
+    elif mode == "clone":
+        frames[-1] = closing[:3] + (("A", 5, 5),)
+    elif mode == "new":
+        frames[-1] = closing + (("E", 3, 3),)
+    elif mode == "early":
+        frames[7] = opening[:3] + (("D", 3, 4),)
+    elif mode == "narrow":
+        frames[-8:] = [row(2, 3, 3, 4)] * 8
+    elif mode == "swapped":
+        frames[-8:] = [row(5, 4, 2, 1)] * 8
+    layout = tuple(frames)
+    if mode in ("narrow", "swapped"):
+        assert card.matches(layout)
+    method = card.verification_method(layout)
+    if mode == "drift":
+        # Still satisfies the headline bounds. It is a different intermediate beat.
+        frames[31] = closing
+        layout = tuple(frames)
+        assert card.matches(tuple(frames)) and method != card.verification_method(tuple(frames))
+    target = replace(old.scenes[1], action=action, state_s1="Trải ra hai phía")
+    cue = "Im lặng. " + card.instruction()
+    notes = {"s1": intention, "s2": criterion}
+
+    def critique(spec):
+        # A count cannot prove the requested final placement or who got there.
+        if mode == "veto" or layout[-1] != closing:
+            return None
+        return dict(notes, s2="Chỉ đếm vật") if mode == "other_note" else notes
+
+    guarded = card.guard(critique, layout=layout, shot=target, criterion=criterion, output_fps=output_fps)
+    plan["scenes"][1].update(action=action, state_s1="Trải ra hai phía")
+    if mode == "crop":
+        plan["scenes"][1]["camera"]["framing"] = "Cận một dải"
+    plan["script"][1]["delivery_notes"] = "Đếm cả đoạn" if mode == "stale" else cue
+    plan["qa_expectations"].append(dict(check_id="bands", target="scene:s2", criterion=criterion,
+        verification_method="Đọc chữ" if mode == "caption" else method,
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=guarded)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode == "clear" else None
+    assert review(old) is None and review(current) == expected
+    if mode == "clear":
+        assert current.qa_expectations[-1].verification_method == card.verification_method(tuple(frames))
+        assert current.scenes[0] == old.scenes[0] and current.transitions == old.transitions
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert loaded.qa_expectations[-1].verification_method == plan["qa_expectations"][-1]["verification_method"]
+    assert review(loaded) == expected
+    timeline = lane.bridge._timeline(loaded, output_fps)
+    assert timeline[0]["duration_frames"] == timeline[1]["start_frame"] == 2 * output_fps
+    assert timeline[1]["script_segments"][0]["delivery_notes"] == plan["script"][1]["delivery_notes"]
+    if expected:
+        # Same timing and script with a foreign visual must not inherit this review.
+        other = replace(first, state_s1="Vật đã bị thay")
+        swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
+        assert lane.bridge._timeline(swapped, output_fps) == timeline
+        assert review(swapped) is None
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        if scene == first:
+            assert note == intention and lines[0].delivery_notes == "Im lặng. " + intention
+            return {"path": str(folder / "unused.png")}
+        assert seen == ["s1", "s2"] and scene == second and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=output_fps,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=output_fps,
+                                        critique=review, build_scene=observe)
+
+
+def test_spread_bounds_oracle():
+    from itertools import combinations_with_replacement, product
+    from ai_commerce.creative.brain_aggregate import occupied_bands, SpreadPlan
+    from ai_commerce.creative._validation import CreativeValidationError
+
+    choices = tuple(combinations_with_replacement(range(1, 5), 2))
+    for intervals in product(choices, repeat=4):
+        observed = {len(set(case)) for case in product(*(range(a, b + 1) for a, b in intervals))}
+        assert occupied_bands(intervals, 4) == (min(observed), max(observed))
+    for bad in ((), ((True, 2),), ((3, 2),), ((0, 1),), ((1, 5),)):
+        with pytest.raises(CreativeValidationError):
+            occupied_bands(bad, 4)
+    plan = SpreadPlan(("A", "B"), 3, 1, 2, 1, 2, 24)
+    layout = ((("A", 2, 2), ("B", 2, 2)), (("A", 1, 2), ("B", 3, 3)))
+    assert plan.matches(layout) and not plan.matches(layout[:1])
+    for invalid in (replace(plan, hold=True), replace(plan, subjects=("A", " Ａ ")),
+                    replace(plan, hold=2), replace(plan, closing_min=1), replace(plan, fps=0)):
+        assert not invalid.matches(layout)
+
+
 @pytest.mark.parametrize("after_effect", [False, True])
 def test_direct_reserved_failure_stays_unknown_and_no_replay(direct, tmp_path, monkeypatch, after_effect):
     owner, key, assets, grants = prepare(direct, tmp_path)

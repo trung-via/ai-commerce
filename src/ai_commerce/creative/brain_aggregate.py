@@ -14,6 +14,102 @@ _BRAIN_SKILL_REPORT = frozenset({"creative-director", "creative-research-evidenc
                                  "creative-quality-intelligence"})
 
 
+def occupied_bands(intervals, bands):
+    """Tight simultaneous occupancy bounds for independent inclusive centre ranges.
+
+    Each visible subject contributes ONE centre, never all pixels it spans.
+    One frame only. Unknown counts or missing landmarks are not intervals.
+    """
+    _need(type(bands) is int and bands > 0 and type(intervals) is tuple and intervals
+          and all(type(pair) is tuple and len(pair) == 2 and all(type(n) is int for n in pair)
+                  and 1 <= pair[0] <= pair[1] <= bands for pair in intervals), "invalid band ranges")
+    # In right-edge order, a shared point at the earliest deadline covers
+    # every remaining interval that could share a point with that interval.
+    # For the maximum, assign the earliest free point before each deadline.
+    last = minimum = 0
+    assigned = set()
+    for lo, hi in sorted(intervals, key=lambda pair: pair[1]):
+        if lo > last:
+            minimum += 1
+            last = hi
+        point = lo
+        while point in assigned:
+            point += 1
+        if point <= hi:
+            assigned.add(point)
+    return minimum, len(assigned)
+
+
+@dataclass(frozen=True, slots=True)
+class SpreadPlan:
+    """Opt-in silent shot. IDs and fixed bands belong to the editor's layout, not a new wire field."""
+
+    subjects: tuple[str, ...]
+    bands: int
+    opening_max: int
+    closing_min: int
+    hold: int
+    frames: int
+    fps: int
+
+    def matches(self, layout):
+        """Check the complete ordered shot, including the last held frame."""
+        if (type(layout) is not tuple or type(self.subjects) is not tuple
+                or not all(type(s) is str and s.strip() for s in self.subjects)
+                or len(set(map(_norm, self.subjects))) != len(self.subjects)
+                or not all(type(n) is int for n in (self.bands, self.opening_max, self.closing_min,
+                                                     self.frames, self.hold, self.fps))
+                or not 1 <= self.opening_max < self.closing_min <= min(self.bands, len(self.subjects))
+                or self.fps <= 0 or self.frames != len(layout) or not 0 < 2 * self.hold <= self.frames):
+            return False
+        for i, row in enumerate(layout):
+            if (type(row) is not tuple or len(row) != len(self.subjects)
+                    or any(type(item) is not tuple or len(item) != 3 or type(item[0]) is not str or item[0] != key
+                           for item, key in zip(row, self.subjects))):
+                return False
+            try:
+                low, high = occupied_bands(tuple(item[1:] for item in row), self.bands)
+            except CreativeValidationError:
+                return False
+            if i < self.hold and high > self.opening_max:
+                return False
+            if i >= self.frames - self.hold and low < self.closing_min:
+                return False
+        return True
+
+    def instruction(self):
+        return (f"Giữ {len(self.subjects)} tâm ({', '.join(self.subjects)}) trên {self.bands} dải cố định, {self.fps} fps. "
+                f"f0–{self.hold - 1} tối đa {self.opening_max} dải, "
+                f"f{self.frames - self.hold}–{self.frames - 1} ít nhất {self.closing_min} dải cùng lúc.")
+
+    def verification_method(self, layout):
+        """Bind the agreed blocking to QA only. Do not put a digest in dialogue or visual prompts."""
+        return self.instruction() + " SHA-256 bố trí " + _hash({"layout": layout})
+
+    def guard(self, critique, *, layout, shot, criterion, output_fps):
+        """Use the independently intended shot and same output clock as the caller."""
+        from fractions import Fraction
+
+        def review(spec):
+            if (not self.matches(layout) or type(output_fps) is not int or output_fps != self.fps
+                    or shot not in spec.scenes or Fraction(str(shot.duration_seconds)) * output_fps != self.frames):
+                return None
+            lines = [s for s in spec.script if s.scene_id == shot.scene_id]
+            method = self.verification_method(layout)
+            if (len(lines) != 1 or lines[0].speech_mode != "SILENCE"
+                    or lines[0].delivery_notes != "Im lặng. " + self.instruction()
+                    or not any(q.target == f"scene:{shot.scene_id}" and q.criterion == criterion
+                               and q.verification_method == method and q.claim_authority == "HYPOTHESIS"
+                               and q.verification_status == "UNVERIFIED" for q in spec.qa_expectations)):
+                return None
+            notes = critique(spec)
+            if type(notes) is dict and notes.get(shot.scene_id) == criterion:
+                return notes
+            return None
+
+        return review
+
+
 def _need(condition, message):
     if not condition:
         raise CreativeValidationError(message)
