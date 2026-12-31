@@ -1,0 +1,253 @@
+"""Scene-dub local speech jobs. No TV service, source media, network or voice cloning."""
+from __future__ import annotations
+
+from hashlib import sha256
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+import struct
+import tempfile
+import wave
+
+RATE = 48000
+SCHEMA = "SceneDubVoiceReceipt.v1"
+STOCK_VOICES = {"stock_mai_anh": "Mai Anh", "stock_thien_minh": "Thiện Minh"}
+MAX_FRAMES = RATE * 180
+MAX_BYTES = MAX_FRAMES * 2 + 65536
+_NAME = re.compile(r"cue_[0-9]{3,6}\.wav\Z")
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _digest(data):
+    return sha256(data).hexdigest()
+
+
+def request_for(job, identity):
+    """Audio identity only: timeline repositioning need not resynthesize speech."""
+    text, voice = job.get("text"), job.get("voice_id")
+    if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+        raise ValueError("VOICE_TEXT_INVALID")
+    if voice not in STOCK_VOICES:
+        raise ValueError("VOICE_STOCK_ID_REQUIRED")
+    if not isinstance(identity, dict) or not identity.get("model") or not identity.get("version"):
+        raise ValueError("VOICE_IDENTITY_REQUIRED")
+    row = {"text": text, "voice_id": voice, "stock_preset": STOCK_VOICES[voice],
+           "delivery": job.get("delivery", "stock_default"), "identity": identity}
+    if len(_json(row)) > 65536:
+        raise ValueError("VOICE_REQUEST_TOO_LARGE")
+    return row
+
+
+def cache_key(job, identity):
+    return _digest(_json(request_for(job, identity)))
+
+
+def _capacity(job):
+    if "start_sample" in job or "end_sample" in job:
+        a, b = job.get("start_sample"), job.get("end_sample")
+        if type(a) is not int or type(b) is not int or not 0 <= a < b:
+            raise ValueError("VOICE_SAMPLE_WINDOW_INVALID")
+        return b - a
+    if "start_ms" in job or "end_ms" in job:
+        a, b = job.get("start_ms"), job.get("end_ms")
+        if type(a) is not int or type(b) is not int or not 0 <= a < b:
+            raise ValueError("VOICE_TIME_WINDOW_INVALID")
+        return (b - a) * 48
+    return MAX_FRAMES
+
+
+def inspect_wav(payload):
+    """Validate one byte snapshot; reject truncated, wrong-format, silent/DC data."""
+    if not isinstance(payload, bytes) or not 44 <= len(payload) <= MAX_BYTES:
+        raise ValueError("VOICE_WAV_SIZE_INVALID")
+    try:
+        with wave.open(BytesIO(payload), "rb") as f:
+            if (f.getnchannels(), f.getsampwidth(), f.getframerate(), f.getcomptype()) != (1, 2, RATE, "NONE"):
+                raise ValueError("VOICE_WAV_FORMAT_INVALID")
+            frames = f.getnframes()
+            if not 0 < frames <= MAX_FRAMES:
+                raise ValueError("VOICE_WAV_FRAMES_INVALID")
+            data = f.readframes(frames)
+    except (EOFError, wave.Error, OSError) as exc:
+        raise ValueError("VOICE_WAV_DECODE_FAILED") from exc
+    if len(data) != frames * 2:
+        raise ValueError("VOICE_WAV_TRUNCATED")
+    lo, hi = 32767, -32768
+    for (x,) in struct.iter_unpack("<h", data):
+        lo = min(lo, x)
+        hi = max(hi, x)
+    if hi == lo or max(abs(lo), abs(hi)) < 8:
+        raise ValueError("VOICE_WAV_SILENT_OR_DC")
+    return {"wav_sha256": _digest(payload), "bytes": len(payload),
+            "frames": frames, "sample_rate": RATE, "channels": 1,
+            "sample_width_bytes": 2, "duration_ms": frames * 1000 / RATE,
+            "peak_pcm": max(abs(lo), abs(hi))}
+
+
+def _receipt(job, payload, identity):
+    stats = inspect_wav(payload)
+    if stats["frames"] > _capacity(job):
+        raise ValueError("VOICE_WAV_OVER_WINDOW")
+    return {"schema": SCHEMA, "key": cache_key(job, identity),
+            "request": request_for(job, identity), "audio": stats,
+            "delivery_applied": "stock_preset_only", "filename": job["wav"],
+            "window_samples": _capacity(job)}
+
+
+def validate_receipt(job, wav_path, receipt, identity):
+    """Explicit expected identity and current job must match the exact WAV bytes."""
+    if isinstance(receipt, (str, Path)):
+        with Path(receipt).open("rb") as f:
+            receipt = json.loads(f.read(65537).decode("utf-8"))
+    path = Path(wav_path)
+    if path.is_symlink() or not path.is_file() or path.name != job["wav"]:
+        raise ValueError("VOICE_FILE_INVALID")
+    with path.open("rb") as f:
+        payload = f.read(MAX_BYTES + 1)
+    if _receipt(job, payload, identity) != receipt:
+        raise ValueError("VOICE_RECEIPT_MISMATCH")
+    return receipt
+
+
+def _exclusive(path, payload):
+    """Never replace an existing success or partial output."""
+    with path.open("xb") as f:
+        f.write(payload)
+
+
+def generate_jobs(jobs, cache_dir, out_dir, producer, identity):
+    """Single local worker. Producer(job)->bytes, cache and materialize fresh output.
+
+    Cache corruption fails closed rather than overwriting or replaying it.
+    Any uncommitted producer failure leaves its marker for explicit reconciliation.
+    Delivery is keyed but stock producer cannot claim acting-style conditioning.
+    """
+    cache_dir, out_dir = Path(cache_dir), Path(out_dir)
+    if cache_dir.is_symlink() or out_dir.is_symlink():
+        raise ValueError("VOICE_DIRECTORY_SYMLINK")
+    rows = list(jobs)
+    names = [j.get("wav") for j in rows]
+    if not names or len(set(names)) != len(names) or any(
+            not isinstance(n, str) or not _NAME.fullmatch(n) for n in names):
+        raise ValueError("VOICE_JOB_FILENAME_INVALID")
+    # Validate requests before creating any output.
+    for job in rows:
+        request_for(job, identity)
+        _capacity(job)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=False)
+    receipts = []
+    for job in rows:
+        key = cache_key(job, identity)
+        wav, sidecar, marker = (cache_dir / (key + suffix)
+                                for suffix in (".wav", ".json", ".inflight"))
+        if any(p.is_symlink() for p in (wav, sidecar, marker)):
+            raise ValueError("VOICE_CACHE_SYMLINK")
+        if marker.exists():
+            raise ValueError("VOICE_INFLIGHT_HOLD")
+        if wav.exists() or sidecar.exists():
+            if not wav.is_file() or not sidecar.is_file():
+                raise ValueError("VOICE_CACHE_INCOMPLETE")
+            with wav.open("rb") as f:
+                payload = f.read(MAX_BYTES + 1)
+            with sidecar.open("rb") as f:
+                stored = json.loads(f.read(65537).decode("utf-8"))
+            expected = {"schema": SCHEMA, "key": key,
+                        "request": request_for(job, identity), "audio": inspect_wav(payload)}
+            if stored != expected:
+                raise ValueError("VOICE_CACHE_MISMATCH")
+        else:
+            _exclusive(marker, b"local voice job started\n")
+            payload = producer(job)
+            stats = inspect_wav(payload)
+            # A long generated cue remains available for diagnosis, but may not
+            # be materialized into an insufficient timing window.
+            stored = {"schema": SCHEMA, "key": key,
+                      "request": request_for(job, identity), "audio": stats}
+            _exclusive(wav, payload)
+            _exclusive(sidecar, _json(stored))
+            marker.unlink()
+        receipt = _receipt(job, payload, identity)
+        dest = out_dir / job["wav"]
+        _exclusive(dest, payload)
+        _exclusive(dest.with_suffix(".json"), _json(receipt))
+        validate_receipt(job, dest, receipt, identity)
+        receipts.append(receipt)
+    return receipts
+
+
+class LocalVieNeuProducer:
+    """Read-only reuse of the existing TV producer in an isolated local process.
+
+    Set process env HF_HUB_OFFLINE=1, HF_HOME=<benchmark>/hf,
+    PYTHONDONTWRITEBYTECODE=1 before constructing. No profiles or TV state used.
+    """
+    def __init__(self, producer_dir, benchmark_root):
+        import importlib
+        from importlib.metadata import version
+        import importlib.util
+        import os
+        import sys
+
+        self.root = Path(benchmark_root).resolve(strict=True)
+        self.producer_dir = Path(producer_dir).resolve(strict=True)
+        if (os.environ.get("HF_HUB_OFFLINE") != "1"
+                or Path(os.environ.get("HF_HOME", ".")).resolve() != self.root / "hf"
+                or not sys.dont_write_bytecode):
+            raise RuntimeError("VOICE_OFFLINE_CHILD_REQUIRED")
+        if version("vieneu") != "3.8.5":
+            raise RuntimeError("VOICE_SDK_VERSION_MISMATCH")
+        sys.path.insert(0, str(self.producer_dir))
+        self.adapter = importlib.import_module("voiceover_vieneu")
+        self.revision = importlib.import_module("voiceover_revision")
+        self.store = importlib.import_module("voiceover_audio_store")
+        for mod in (self.adapter, self.revision, self.store):
+            if Path(mod.__file__).resolve().parent != self.producer_dir:
+                raise RuntimeError("VOICE_PRODUCER_ORIGIN_MISMATCH")
+        sdk_dir = Path(importlib.util.find_spec("vieneu").origin).parent
+        raw = (sdk_dir / "assets" / "voices_v3_turbo.json").read_bytes()
+        stock = json.loads(raw)["presets"]
+        if not all(x in stock for x in STOCK_VOICES.values()):
+            raise RuntimeError("VOICE_STOCK_PRESET_MISSING")
+        codec_ref = (self.root / "hf" / "hub" /
+                     ("models--" + self.adapter.CODEC_REPO.replace("/", "--")) /
+                     "refs" / "main")
+        if codec_ref.read_text(encoding="ascii").strip() != self.adapter.CODEC_REVISION:
+            raise RuntimeError("VOICE_CODEC_REF_NOT_PINNED")
+        self.identity = {
+            "model": self.adapter.MODEL_REPO,
+            "version": "vieneu-sdk-3.8.5-int8-cpu",
+            "model_revision": self.adapter.MODEL_REVISION,
+            "codec_repo": self.adapter.CODEC_REPO,
+            "codec_revision": self.adapter.CODEC_REVISION,
+            "stock_presets_sha256": _digest(raw),
+            "producer_sha256": _digest(Path(self.adapter.__file__).read_bytes()),
+            "wav_store_sha256": _digest(Path(self.store.__file__).read_bytes()),
+            "delivery_mode": "stock_preset_only"
+        }
+        # Scratch session only; no production owner service or user profiles.
+        self.session = self.adapter.VieNeuOnnxSession(voice=STOCK_VOICES["stock_mai_anh"],
+                                                     benchmark_root=self.root)
+
+    def __call__(self, job):
+        request_for(job, self.identity)
+        self.session.voice = STOCK_VOICES[job["voice_id"]]
+        key = cache_key(job, self.identity)
+        # Production store reused only in a fresh temporary local directory.
+        # No mastering profile or user reference passed.
+        cue = self.revision.NarrationCue(1, 0, 180000, job["text"], key)
+        with tempfile.TemporaryDirectory(prefix="scene-dub-voice-") as td:
+            store = self.store.VoiceoverWavStore(Path(td))
+            result, fresh = store.synthesize(cue, self.session.stream(cue))
+            checked = store.read_verified(cue)
+            if not fresh or checked is None or result.wav_sha256 != _digest(checked[1]):
+                raise RuntimeError("VOICE_LOCAL_PRODUCER_RECEIPT_MISMATCH")
+            return checked[1]
+
+    def close(self):
+        self.session.close()
