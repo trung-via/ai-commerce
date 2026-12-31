@@ -12,9 +12,10 @@ from ai_commerce.production_orchestration import a03_brain_acceptance as accepta
 from ai_commerce.production_orchestration import direct_local_lifecycle as lane
 from ai_commerce.production_orchestration.contracts import canonical_bytes, digest
 from .scene_dub import plan, stamp
+from .voice_jobs import SCHEMA, request_for, cache_key, _capacity, _json, _digest
 
 
-def consume_preview(owner, key, *, grants, preview_kwargs, variant, render_spec, width=1080, height=1920,
+def consume_preview(owner, key, *, grants, preview_kwargs, variant, render_spec, render_receipt, voice_identity, synthetic_fixture=False, width=1080, height=1920,
                     fps=24, channel="tiktok"):
     """Run/reopen exact A03->A04->E01->A08; returns (dispatches, output or None)."""
     if isinstance(preview_kwargs, (str, Path)):
@@ -61,14 +62,50 @@ def consume_preview(owner, key, *, grants, preview_kwargs, variant, render_spec,
                           silence=False, allow_motion=True, audio_wav=args["audio_wav"],
                           audio_origin=args["audio_origin"], subtitles_srt=args["subtitles_srt"],
                           subtitle_origin=args["subtitle_origin"], channel=channel)
+    if isinstance(render_receipt, (str, Path)):
+        render_receipt = json.loads(Path(render_receipt).read_text(encoding="utf8"))
+    if (not isinstance(render_receipt, dict) or render_receipt.get("status") != "PREVIEW_ONLY"
+            or render_receipt.get("already_assembled") is not True
+            or render_receipt.get("plan_sha256") != digest(p)
+            or render_receipt.get("duration_frames") != p["duration_frames"]
+            or render_receipt.get("duration_samples") != p["duration_samples"]
+            or render_receipt.get("affiliate") is not p["affiliate"]
+            or render_receipt.get("product") != sku
+            or render_receipt.get("payoff_frames") != p.get("payoff_frames")
+            or render_receipt.get("media") != {k:intent[k] for k in ("assets", "audio", "subtitles")}
+            or render_receipt.get("audio_wav") != intent["audio"]["path"]
+            or render_receipt.get("subtitles_srt") != intent["subtitles"]["path"]):
+        raise ValueError("Prepared render receipt differs from plan or current media")
+    if (not isinstance(voice_identity, dict) or type(synthetic_fixture) is not bool
+            or synthetic_fixture != (voice_identity.get("model") == "offline-test-fixture")
+            or render_receipt.get("synthetic_fixture") is not synthetic_fixture
+            or render_receipt.get("voice_identity") != voice_identity):
+        raise ValueError("Prepared voice identity or synthetic scope mismatch")
+    receipts = render_receipt.get("voice_receipts")
+    if not isinstance(receipts, list) or len(receipts) != len(p["jobs"]):
+        raise ValueError("Missing strict prepared voice receipts")
+    for job, row in zip(p["jobs"], receipts):
+        r = row["receipt"]
+        a = r.get("audio", {})
+        if (r.get("schema") != SCHEMA or r.get("key") != cache_key(job, voice_identity)
+                or r.get("request") != request_for(job, voice_identity) or r.get("role") != job["role"]
+                or r.get("filename") != job["wav"] or r.get("delivery_applied") != "stock_preset_only"
+                or r.get("window_samples") != _capacity(job)
+                or any(r.get(k) != job[k] for k in ("start_ms", "end_ms", "start_sample", "end_sample"))
+                or row.get("receipt_sha256") != _digest(_json(r))
+                or type(a.get("frames")) is not int or not 0 < a["frames"] <= _capacity(job)):
+            raise ValueError("Prepared strict voice receipt differs from exact plan job")
     root = lane._root(owner, key)
     binding = {"variant": variant, "sku": sku, "affiliate": p["affiliate"],
                "plan_sha256": digest(p), "package_sha256": accepted.package_sha256,
-               "intent_sha256": digest(intent)}
+               "intent_sha256": digest(intent), "render_receipt_sha256": digest(render_receipt),
+               "synthetic_fixture": synthetic_fixture}
     saved_intent = root / "intent.json"
     if saved_intent.exists() and saved_intent.read_bytes() != canonical_bytes(intent):
         raise ValueError("Prepared input differs from existing lifecycle intent")
     owner._write_immutable_bytes(root / "scene-dub-binding.json", canonical_bytes(binding), limit=131072)
+    # Prebind immutable intent so lower lifecycle's own rehash rejects byte changes before dispatch.
+    owner._write_immutable_bytes(saved_intent, canonical_bytes(intent), limit=131072)
     dispatches = lane.run_direct_local_lifecycle(owner, key, grants=grants, **args,
                                                 width=width, height=height, fps=fps, channel=channel)
     if len(dispatches) != 3 or any(r.status != "SUCCESS" for r in dispatches):
@@ -122,5 +159,6 @@ def draft_distribution(output, *, owner, key, variant, sku=None, affiliate_url=N
     return {"variant": variant, "sku": sku, "affiliate_url": affiliate_url,
             "affiliate_status": "FIXTURE_ONLY" if affiliate_url else "NONE" if variant == "C" else "UNAVAILABLE",
             "caption": output["caption"], "title": output["title"], "hashtags": output["hashtags"],
-            "a08_package_sha256": output["package_sha256"], "publication_status": "NOT_ATTEMPTED",
+            "a08_package_sha256": output["package_sha256"], "render_receipt_sha256": binding["render_receipt_sha256"],
+            "synthetic_fixture": binding["synthetic_fixture"], "publication_status": "NOT_ATTEMPTED",
             "publication_authority": "NONE"}

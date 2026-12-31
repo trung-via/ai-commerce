@@ -8,6 +8,8 @@ from pathlib import Path
 from fractions import Fraction
 
 from ai_commerce.scene_dub.voice_jobs import read_verified_snapshot
+from ai_commerce.media.files import hash_file
+from ai_commerce.production_orchestration.contracts import digest
 
 RATE = 48000
 FPS = 24
@@ -146,6 +148,12 @@ def verify_video(path, frames, *, audio=False):
           if audio else len(a) == 0, "unexpected audio stream")
 
 
+def _media_pin(path, origin=ORIGIN):
+    path = Path(path).resolve()
+    sha, size = hash_file(path)
+    return {"path": str(path), "sha256": sha, "size_bytes": size, "asset_origin": origin}
+
+
 def prepare(spec, root, wav_dir, out, *, voice_identity=None, synthetic_fixture=False):
     p = plan(spec)
     track, voice_receipts = soundtrack(p, wav_dir, voice_identity=voice_identity,
@@ -193,7 +201,10 @@ def prepare(spec, root, wav_dir, out, *, voice_identity=None, synthetic_fixture=
                   duration_frames=p["duration_frames"], duration_samples=p["duration_samples"],
                   audio_wav=str(audio.resolve()), subtitles_srt=str(subs.resolve()),
                   affiliate=p["affiliate"], already_assembled=True,
-                  voice_receipts=voice_receipts, synthetic_fixture=synthetic_fixture)
+                  voice_receipts=voice_receipts, synthetic_fixture=synthetic_fixture,
+                  voice_identity=voice_identity, plan_sha256=digest(p),
+                  media={"assets": {k: _media_pin(v["path"], v["asset_origin"]) for k,v in assets.items()},
+                         "audio": _media_pin(audio), "subtitles": _media_pin(subs)})
     if p["affiliate"]:
         result.update(product=p["product"], payoff_frames=p["payoff_frames"])
     args = dict(imported_preview=True, scene_assets=assets, allow_motion=True, silence=False,

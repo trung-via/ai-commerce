@@ -1,6 +1,8 @@
 import json
 from dataclasses import replace
 import wave, struct
+from io import BytesIO
+from pathlib import Path
 import pytest
 
 from ai_commerce.scene_dub.consumer import consume_preview, draft_distribution
@@ -15,7 +17,8 @@ from test_a03_brain_aggregate import make
 from test_a03_brain_acceptance import _transfer
 from test_a12_integration import _sample_snapshot, CAPTURE
 from test_a06_a03_package_bridge import _motion_clip
-from test_a06_m6_audio_srt_assisted import captions
+from ai_commerce.scene_dub.scene_dub import plan, prepare
+from ai_commerce.scene_dub.voice_jobs import generate_jobs
 from test_direct_local_lifecycle import rows
 
 
@@ -51,7 +54,8 @@ def test_scene_dub_real_direct_imported_preview_and_draft(tmp_path, monkeypatch,
     body["r3"]["evidence_refs"] = []
     body["r3"]["production_spec"]["attributions"] = []
     spec = body["r3"]["production_spec"]
-    spec["scenes"][1]["duration_seconds"] = 2.0 if sku else 2.5
+    spec["scenes"][0]["duration_seconds"] = 1.0
+    spec["scenes"][1]["duration_seconds"] = 1.0 if sku else 1.5
     label = "Fixture" if sku else "Control"
     spec["scenes"][0]["speech_mode"] = "SPOKEN"
     for i, seg in enumerate(spec["script"]):
@@ -65,43 +69,63 @@ def test_scene_dub_real_direct_imported_preview_and_draft(tmp_path, monkeypatch,
     r3 = store._read("brain-r3-results", accepted.r3_sha256)
     package = store._read("brain-production-packages", accepted.package_sha256)
     assert package["r2_receipt_sha256"] == r3["r2_receipt_sha256"] == accepted.r2_sha256
-    assets = {scene["scene_id"]: {"path": str(_motion_clip(tmp_path / f"scene-{i}.mp4", fps=2,
-              frames=int(scene["duration_seconds"]*2))), "asset_origin":"LOCAL_IMPORTED_PREVIEW"}
-              for i, scene in enumerate(package["spec"]["scenes"])}
-    total = sum(s["duration_seconds"] for s in package["spec"]["scenes"])
-    audio = tmp_path / "dub.wav"
-    with wave.open(str(audio), "wb") as stream:
-        stream.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
-        stream.writeframes(struct.pack("<hh", 1000, -1000) * int(total * 24000))
-    srt = captions(tmp_path / "dub.srt", f"1\n00:00:00,500 --> 00:00:02,000\n{label} 1\n\n2\n00:00:05,000 --> 00:00:06,000\n{label} 2\n\n")
-    render_spec = dict(affiliate=variant=="B", cast={"x":"voice1","y":"voice2"}, cuts=[
-        dict(scene_id="s1", source="scene-0.mp4", in_ms=0, duration_ms=4500,
-             lines=[dict(role="x",text=f"{label} 1",from_ms=500,to_ms=2000)]),
-        dict(scene_id="s2", source="scene-1.mp4", in_ms=0, duration_ms=2000 if sku else 2500,
-             lines=[dict(role="y",text=f"{label} 2",from_ms=500,to_ms=1500)])])
+    for i, scene in enumerate(package["spec"]["scenes"]):
+        _motion_clip(tmp_path / f"scene-{i}.mp4", fps=24, frames=int(scene["duration_seconds"]*24)+3*i)
+    render_spec = dict(affiliate=variant=="B", cast={"x":"stock_mai_anh","y":"stock_thien_minh"}, cuts=[
+        dict(scene_id="s1", source="scene-0.mp4", in_ms=0, duration_ms=1000,
+             lines=[dict(role="x",text=f"{label} 1",from_ms=125,to_ms=500)]),
+        dict(scene_id="s2", source="scene-1.mp4", in_ms=125, duration_ms=1000 if sku else 1500,
+             lines=[dict(role="y",text=f"{label} 2",from_ms=125,to_ms=500)])])
     if sku:
         render_spec["cuts"][-1].update(sku=sku, callback="fixture payoff")
-    kwargs = dict(imported_preview=True, scene_assets=assets, allow_motion=True, silence=False,
-                  audio_wav=str(audio), audio_origin="LOCAL_IMPORTED_PREVIEW", subtitles_srt=str(srt),
-                  subtitle_origin="LOCAL_IMPORTED_PREVIEW")
-    p = tmp_path / "preview_kwargs.json"
-    p.write_text(json.dumps(kwargs), encoding="utf8")
+    voice_identity = {"model":"offline-test-fixture", "version":"1"}
+    def voice(job):
+        b = BytesIO()
+        with wave.open(b, "wb") as stream:
+            stream.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+            stream.writeframes(struct.pack("<hh", 1000, -1000) * 6000)
+        return b.getvalue()
+    generate_jobs(plan(render_spec)["jobs"], tmp_path/"cache", tmp_path/"voices", voice, voice_identity)
+    render_receipt = prepare(render_spec, tmp_path, tmp_path/"voices", tmp_path/"prepared",
+                             voice_identity=voice_identity, synthetic_fixture=True)
+    p = tmp_path/"prepared"/"preview_kwargs.json"
+    kwargs = json.loads(p.read_text(encoding="utf8"))
+    audio, srt = Path(kwargs["audio_wav"]), Path(kwargs["subtitles_srt"])
+    receipt_path = p.with_name("render_receipt.json")
+    common = dict(render_receipt=receipt_path, voice_identity=voice_identity, synthetic_fixture=True,
+                  width=64,height=96,fps=24)
     grants = tuple(replace(grant, route_id=route) for route in lane.ROUTES)
     bad_spec = json.loads(json.dumps(render_spec)); bad_spec["cuts"][0]["duration_ms"] += 500
     with pytest.raises(ValueError, match="IDs or duration"):
-        consume_preview(owner,key,grants=grants,preview_kwargs=p,variant=variant,render_spec=bad_spec,width=64,height=96,fps=2)
+        consume_preview(owner,key,grants=grants,preview_kwargs=p,variant=variant,render_spec=bad_spec,**common)
     if sku:
         other = json.loads(json.dumps(render_spec)); other["affiliate"] = False
         other["cuts"][-1].pop("sku"); other["cuts"][-1].pop("callback")
         with pytest.raises(ValueError, match="separate product-free"):
-            consume_preview(owner,key,grants=grants,preview_kwargs=p,variant="C",render_spec=other,width=64,height=96,fps=2)
+            consume_preview(owner,key,grants=grants,preview_kwargs=p,variant="C",render_spec=other,**common)
+    # All failures precede dispatch and preserve existing A10 outbox.
+    prior = rows(owner)
+    for altered in (dict(render_receipt, plan_sha256="0"*64), dict(render_receipt, voice_receipts=[])):
+        with pytest.raises(ValueError):
+            consume_preview(owner,key,grants=grants,preview_kwargs=p,variant=variant,
+                            render_spec=render_spec,**(common | {"render_receipt":altered}))
+    with pytest.raises(ValueError, match="synthetic scope"):
+        consume_preview(owner,key,grants=grants,preview_kwargs=p,variant=variant,
+                        render_spec=render_spec,**(common | {"synthetic_fixture":False}))
+    raw = audio.read_bytes(); audio.write_bytes(raw[:-2]+b"\x10\x00")
+    with pytest.raises(ValueError, match="current media"):
+        consume_preview(owner,key,grants=grants,preview_kwargs=p,variant=variant,render_spec=render_spec,**common)
+    audio.write_bytes(raw)
+    assert rows(owner) == prior
     original = lane.bridge.run_package
     calls = []
     def observed(*a, **k):
         calls.append(1)
-        return original(*a, **k)
+        try: return original(*a, **k)
+        except Exception as exc:
+            print("E01 fixture error:", repr(exc)); raise
     monkeypatch.setattr(lane.bridge,"run_package",observed)
-    result, output = consume_preview(owner,key,grants=grants,preview_kwargs=p,variant=variant,render_spec=render_spec,width=64,height=96,fps=2)
+    result, output = consume_preview(owner,key,grants=grants,preview_kwargs=p,variant=variant,render_spec=render_spec,**common)
     assert [x.status for x in result] == ["SUCCESS"]*3 and calls == [1]
     assert result[1].receiver_receipt["generation_performed"] is False
     assert result[1].receiver_receipt["audio_source_sha256"] == bytes_digest(audio.read_bytes())
@@ -124,5 +148,5 @@ def test_scene_dub_real_direct_imported_preview_and_draft(tmp_path, monkeypatch,
     def forbidden(*a, **k): pytest.fail("rerender or export")
     monkeypatch.setattr(lane.bridge,"run_package",forbidden)
     monkeypatch.setattr(lane.assisted,"export_a03_package",forbidden)
-    repeat, out = consume_preview(owner,key,grants=grants,preview_kwargs=kwargs,variant=variant,render_spec=render_spec,width=64,height=96,fps=2)
+    repeat, out = consume_preview(owner,key,grants=grants,preview_kwargs=kwargs,variant=variant,render_spec=render_spec,**common)
     assert out == output and [r.event for r in repeat] == [r.event for r in result] and rows(owner) == before
