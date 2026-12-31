@@ -19542,14 +19542,15 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
 
     delivery_seq = [0]
 
-    def deliver_next(*, unknown=False):
+    def deliver_next(*, unknown=False, through=None):
         current = reopen()
         sent = []
         with current.journal.locked(current.registration, execution_owner=current.principal) as (txn, _):
             db = txn.connection
             has_wakes = db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is not None
             demand = packet = None
-            for (did,) in r._unreserved_project_demands(db, has_wakes):
+            for (did,) in r._unreserved_project_demands(db, has_wakes, through=through,
+                                                           project_only=through is not None):
                 candidate = current.journal._read_decision_demand(db, did)
                 if candidate is not None and candidate.classification == "DECISION_NEEDED":
                     pkt = r._project_packet(txn, candidate)
@@ -19593,6 +19594,96 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
         jobs=jobs, associated_prs=associated_prs, open_prs=open_prs,
         tick=tick, deliver_next=deliver_next, api=api, repo=repo, i=i,
     )
+
+
+def _establish_live_completion_floor(f, monkeypatch, *, page=1):
+    cutoff = int(r._timestamp("2026-12-30T12:00:00Z"))
+    scope = f.raw["ui_delivery"][r._STANDING_EF02]
+    cursor = {"scope": r._project_workflow_completion_scope(f.registration, scope),
+              "page": page, "offset": 1 if page > 1 else 0}
+    with monkeypatch.context() as patch:
+        patch.setattr(r.time, "time", lambda: cutoff)
+        with f.runtime.journal.locked(f.registration, execution_owner=f.runtime.principal) as (txn, _):
+            txn.write_standing_cursor(cursor)
+            txn.write_standing_cursor(cursor, clear_approval=4001, live_only=True)
+            assert r._read_standing_cursor(txn.connection)["live_after"] == cutoff
+    return cutoff, cursor
+
+
+def test_live_completion_floor_preserves_historical_pending_no_tab_and_fresh_exact_event(
+    project_workflow_completion_ingress, monkeypatch,
+):
+    f = project_workflow_completion_ingress
+    # Preexisting pending decision is retained behind the approved rowid clear.
+    old_pending = f.add_run(_workflow_completion_run(4000))
+    assert f.tick().code == "CHROME_NOT_READY"
+    f.pages[1].remove(old_pending)
+    cutoff, cursor = _establish_live_completion_floor(f, monkeypatch, page=8)
+    # Deep sweep discovers a real old completion; neither a newer list timestamp
+    # nor an old failure can promote it to a live tab. Exact attempt wins.
+    old = _workflow_completion_run(4002, conclusion="failure")
+    f.add_run(dict(old, updated_at="2026-12-30T13:00:00Z"), page=8, attempt_row=old)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    # A missing exact completion timestamp cannot be assumed fresh.
+    unknown = _workflow_completion_run(4003)
+    unknown.pop("updated_at")
+    f.add_run(dict(unknown, updated_at="2026-12-30T13:00:00Z"), attempt_row=unknown)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    # Equal precision-boundary second is also not evidence of a later event.
+    f.add_run(dict(_workflow_completion_run(4004), updated_at="2026-12-30T12:00:00Z"))
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
+        rows = {r.Journal._read_decision_demand(db, did).coverage[0].identity.object_id:
+                r.Journal._read_decision_demand(db, did).classification
+                for did, in db.execute("SELECT decision_id FROM decision_demands")}
+        assert rows == {4000: "DECISION_NEEDED", 4002: "UNCLASSIFIED",
+                        4003: "UNCLASSIFIED", 4004: "UNCLASSIFIED"}
+        assert r._unreserved_project_demands(db, False, through=1, project_only=True).fetchone() is None
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is None
+    # A run created long before cutover but completing later is truly fresh.
+    f.add_run(dict(_workflow_completion_run(4005, conclusion="failure"), updated_at="2026-12-30T12:00:01Z"))
+    assert f.tick().code == "CHROME_NOT_READY"
+    with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
+        only, = list(r._unreserved_project_demands(db, False, through=1, project_only=True))
+        assert r.Journal._read_decision_demand(db, only[0]).coverage[0].identity.object_id == 4005
+        assert r._read_standing_cursor(db)["live_after"] == cutoff
+        assert r._live_workflow_completion_demands(db, f.registration, f.raw["ui_delivery"][r._STANDING_EF02]) == {(4005,1)}
+    demand, _, delivered, _ = f.deliver_next(through=1)
+    assert demand.coverage[0].identity.object_id == 4005 and delivered.status == "UI_TURN_OBSERVED"
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    # Repeating the same approval and ordinary polling cannot move the floor.
+    with f.runtime.journal.locked(f.registration, execution_owner=f.runtime.principal) as (txn, _):
+        saved = r._read_standing_cursor(txn.connection)
+        txn.write_standing_cursor(saved, clear_approval=4001, live_only=True)
+        txn.write_standing_cursor(dict(saved, live_after=cutoff+600))
+        assert r._read_standing_cursor(txn.connection) == saved
+
+
+@pytest.mark.parametrize("updated_at, expected", [
+    ("2026-12-30T12:00:01Z", "DECISION_NEEDED"),
+    ("2026-12-30T11:59:59Z", "UNCLASSIFIED"),
+])
+def test_live_completion_floor_recovers_crash_source_with_exact_attempt_metadata(
+    project_workflow_completion_ingress, monkeypatch, updated_at, expected,
+):
+    f = project_workflow_completion_ingress
+    _establish_live_completion_floor(f, monkeypatch)
+    original = f.add_run(dict(_workflow_completion_run(4010), updated_at=updated_at))
+    def crash(*args, **kwargs):
+        raise SimulatedWakeHubCrash()
+    with monkeypatch.context() as patch:
+        patch.setattr(r, "_admit_project_workflow_completion", crash)
+        with pytest.raises(SimulatedWakeHubCrash):
+            f.tick()
+    f.pages[1].remove(original)
+    f.calls.clear()
+    assert f.tick().code == ("CHROME_NOT_READY" if expected == "DECISION_NEEDED" else "PROJECT_DECISION_WAITING")
+    assert any("/runs/4010/attempts/1" in url for url in f.calls)
+    with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
+        did, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        assert r.Journal._read_decision_demand(db, did).classification == expected
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is None
 
 
 def test_generic_workflow_completion_discovery_admits_all_eligible_types_and_skips_ineligible(

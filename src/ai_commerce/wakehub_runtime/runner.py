@@ -1246,6 +1246,7 @@ class GitHubEventSource:
         self.project_request_fingerprint: str | None = None
         self.project_report: dict | None = None
         self.workflow_completion_record_only = False
+        self.workflow_completion_dormant = False
         self.workflow_completion_live_dependency = None
         self.workflow_completion_gate_dependency = None
         self.project_diagnostic: str | None = None
@@ -1575,6 +1576,7 @@ class GitHubEventSource:
                                  gate_coverage=None) -> SourceEvent | None:
         self.verified_event = None
         self.workflow_completion_record_only = False
+        self.workflow_completion_dormant = False
         self.workflow_completion_live_dependency = None
         self.workflow_completion_gate_dependency = None
         self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
@@ -1653,6 +1655,8 @@ class GitHubEventSource:
                     continue
                 self.project_diagnostic = None
                 self.workflow_completion_record_only = disposition == "RECORD_ONLY"
+                self.workflow_completion_dormant = not _workflow_completion_after_live_cutover(
+                    attempt_row, cursor.get("live_after"))
                 identity = SourceIdentity(_WORKFLOW_COMPLETED, REPOSITORY, attempt_proof["run_id"],
                                           attempt_proof["run_attempt"], repository_id=repo_id)
                 payload_sha = digest(attempt_proof)
@@ -3705,6 +3709,25 @@ def _validate_workflow_completed_proof(proof: object, *, code: str = "EXECUTION_
         raise RuntimeHold(code) from None
 
 
+def _workflow_completion_after_live_cutover(row: dict, live_after: int | None) -> bool:
+    """The exact completed attempt, never its mutable list position, opens the live lane.
+
+    Only a fresh owner-authorized backlog clear establishes this boundary. Older
+    and timestamp-unproven attempts remain in the journal for explicit review;
+    they do not create a background tab. Legacy enrollment has no such floor.
+    """
+    if live_after is None:
+        return True
+    try:
+        updated = _timestamp(row.get("updated_at"))
+        created = _timestamp(row.get("created_at"))
+    except RegistrationBlocked:
+        return False
+    # Provider timestamps have second precision. Equal-second ordering cannot
+    # prove completion after the owner-approved boundary.
+    return updated >= created and updated > live_after
+
+
 def _extract_workflow_completed_proof(row: object, repository_id: int) -> dict | None:
     if type(row) is not dict or row.get("status") != "completed":
         return None
@@ -3968,7 +3991,7 @@ def _validate_project_issue_proof(proof: dict) -> None:
 
 def _validate_standing_cursor(value: object) -> None:
     invalid = "STANDING_EF02_CURSOR_INVALID"
-    _require(type(value) is dict and value.keys() - {"clear"} == {"scope", "page", "offset"}
+    _require(type(value) is dict and value.keys() - {"clear", "live_after"} == {"scope", "page", "offset"}
              and _chrome_digest(value["scope"]) and _github_id(value["page"])
              and type(value["offset"]) is int and 0 <= value["offset"] <= _STANDING_EF02_PAGE_SIZE, invalid)
     if "clear" in value:
@@ -3977,6 +4000,9 @@ def _validate_standing_cursor(value: object) -> None:
                  and type(clear["through"]) is int and 0 <= clear["through"] <= 2**63 - 1
                  and _github_id(clear["approval_comment_id"]) and clear["approval_comment_id"] <= 2**53 - 1,
                  invalid)
+    if "live_after" in value:
+        _require("clear" in value and type(value["live_after"]) is int
+                 and 0 < value["live_after"] <= 2**53 - 1, invalid)
 
 
 def _read_standing_cursor(db) -> dict:
@@ -4847,14 +4873,18 @@ class _SQLiteTransaction:
             db.rollback()
             raise
 
-    def write_standing_cursor(self, cursor: dict, *, clear_approval: int | None = None) -> None:
+    def write_standing_cursor(self, cursor: dict, *, clear_approval: int | None = None,
+                              live_only: bool = False) -> None:
         _validate_standing_cursor(cursor)
+        _require(type(live_only) is bool and (not live_only or clear_approval is not None),
+                 "STANDING_EF02_CURSOR_INVALID")
         self.journal._owner(self.owner)
         db = self.connection
         try:
             db.execute("BEGIN IMMEDIATE")
             saved = _saved_standing_cursor(db)
             marker = saved.get("clear")
+            live_after = saved.get("live_after")
             if clear_approval is not None:
                 _require(_github_id(clear_approval) and clear_approval <= 2**53 - 1,
                          "STANDING_EF02_CURSOR_INVALID")
@@ -4865,10 +4895,16 @@ class _SQLiteTransaction:
                 through = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM decision_demands").fetchone()[0] \
                     if self.decision_tables else 0
                 marker = {"through": through, "approval_comment_id": clear_approval}
+                if live_only:
+                    # Capture the live source floor WITH the journal rowid clear.
+                    # Never advance it on an ordinary tick or repeated approval.
+                    live_after = max(live_after or 0, int(time.time()))
                 cursor = saved or cursor
-            cursor = {key: value for key, value in cursor.items() if key != "clear"}
+            cursor = {key: value for key, value in cursor.items() if key not in ("clear", "live_after")}
             if marker is not None:
                 cursor["clear"] = marker
+            if live_after is not None:
+                cursor["live_after"] = live_after
             _validate_standing_cursor(cursor)
             db.execute(_STANDING_CURSOR_TABLE.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
             db.execute("INSERT INTO standing_ef02_cursor VALUES (1, ?) "
@@ -10782,6 +10818,14 @@ def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = No
     excluded = (" AND NOT EXISTS (SELECT 1 FROM project_wakes w WHERE w.decision_id=d.decision_id)"
                 if has_wakes else "")
     args = (through, through)
+    if project_only:
+        # Historical generic obligations stay searchable but must not consume the
+        # bounded live-demand scan or enter a producer's tab/send path.
+        excluded += (" AND NOT COALESCE((CASE WHEN json_valid(d.contract) THEN "
+                     "json_extract(d.contract, '$.obligation') END=? AND "
+                     "CASE WHEN json_valid(d.contract) THEN "
+                     "json_extract(d.contract, '$.classification') END='UNCLASSIFIED'),0)")
+        args += (_WORKFLOW_COMPLETED_OBLIGATION,)
     if has_wakes and project_only:
         # Frozen reservations are quiet, but a successor for the same obligation is still fenced.
         phase = "CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END"
@@ -11144,7 +11188,7 @@ def _project_workflow_completions_progress(
 
 
 def _admit_project_workflow_completion(txn: _SQLiteTransaction, event: SourceEvent, scope: dict,
-                                       *, record_only: bool = False) -> None:
+                                       *, record_only: bool = False, dormant: bool = False) -> None:
     journal, registration, identity = txn.journal, txn.registration, event.identity
     request = _workflow_completion_request(identity)
     selector = ExecutionAlias("github_run_attempt", (identity.repository, identity.object_id, identity.attempt))
@@ -11158,7 +11202,7 @@ def _admit_project_workflow_completion(txn: _SQLiteTransaction, event: SourceEve
             _WORKFLOW_COMPLETED_OBLIGATION,
             f"{scope_pin}:{identity.key}",
             (coverage,),
-            "RECORD_ONLY" if record_only else "DECISION_NEEDED",
+            "RECORD_ONLY" if record_only else ("UNCLASSIFIED" if dormant else "DECISION_NEEDED"),
         )
         journal._record_decision_demand(db, registration, demand)
 
@@ -11254,7 +11298,8 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                         and source.workflow_completion_live_dependency in _live_workflow_completion_demands(
                             txn.connection, registration, scope))))
                 _admit_project_workflow_completion(
-                    txn, selected, scope, record_only=(source.workflow_completion_record_only and gate_covered))
+                    txn, selected, scope, record_only=(source.workflow_completion_record_only and gate_covered),
+                    dormant=source.workflow_completion_dormant)
         if incomplete_generic:
             for identity in incomplete_generic:
                 if selected is not None and identity == selected.identity:
@@ -11271,8 +11316,24 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                         and _timestamp(proof["created_at"]) >= _timestamp(scope[_COMPLETION_NOT_BEFORE])):
                     recovered = Event(**record["event"])
                     _require(recovered.key(registration) == event_key, "EXECUTION_LINEAGE_INVALID")
+                    dormant = False
+                    if (live_after := cursor.get("live_after")) is not None:
+                        # A source staged before a crash may not have a demand yet.
+                        # Reopen exact attempt metadata; NEVER infer freshness from
+                        # local admission time or from the frozen creation time.
+                        try:
+                            row = source.reader.read_json(
+                                f"{_API}/repos/{REPOSITORY}/actions/runs/{identity.object_id}/attempts/{identity.attempt}",
+                                source.reader.credential())
+                            exact = _extract_workflow_completed_proof(row, scope["repository_id"])
+                            if not _same_workflow_completion(proof, exact):
+                                break  # preserve incomplete evidence for the next authenticated read
+                        except (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError):
+                            break
+                        dormant = not _workflow_completion_after_live_cutover(row, live_after)
                     _admit_project_workflow_completion(
-                        txn, SourceEvent(identity, recovered.payload_sha256, recovered), scope)
+                        txn, SourceEvent(identity, recovered.payload_sha256, recovered), scope,
+                        dormant=dormant)
                     break
         if cursor != saved:
             authority.revalidate_local()
@@ -18832,9 +18893,11 @@ def _clear_project_wake_backlog(config: Path, root: Path, owner: tuple[Path, int
             _require(apply, failure)
             pin = _project_workflow_completion_scope(registration, scope)
             txn.write_standing_cursor(saved or _standing_cursor_for_scope(saved, pin),
-                                      clear_approval=approval_comment_id)
-            marker = _read_standing_cursor(txn.connection).get("clear", {})
-            _require(marker.get("approval_comment_id") == approval_comment_id, failure)
+                                      clear_approval=approval_comment_id, live_only=True)
+            cursor = _read_standing_cursor(txn.connection)
+            marker = cursor.get("clear", {})
+            _require(marker.get("approval_comment_id") == approval_comment_id
+                     and "live_after" in cursor, failure)
         check_journal_identity()
 
 
