@@ -66,6 +66,72 @@ def parse_brain_wire(raw, *, request_sha256, reservation_id, correlation_id):
     return body
 
 
+def continuous_positions(rows, *, max_step, start=None, finish=None):
+    """Return only x positions on complete paths through consecutive frames.
+
+    Use a fixed axis with distinct integer positions per frame. Empty rows
+    mean no observation. A singleton path is geometric consistency only.
+    """
+    from bisect import bisect_left
+
+    _need(type(max_step) is int and max_step >= 0 and type(rows) in (list, tuple) and rows,
+          "invalid position sequence")
+    ordered = []
+    for row in rows:
+        _need(type(row) in (list, tuple) and all(type(x) is int for x in row)
+              and len(set(row)) == len(row), "invalid positions")
+        ordered.append(tuple(sorted(row)))
+
+    for i, anchor in ((0, start), (-1, finish)):
+        if anchor is not None:
+            _need(type(anchor) is int, "invalid position anchor")
+            ordered[i] = (anchor,) if anchor in ordered[i] else ()
+
+    def reachable(row, adjacent):
+        def linked(x):
+            i = bisect_left(adjacent, x - max_step)
+            return i < len(adjacent) and adjacent[i] <= x + max_step
+
+        return tuple(x for x in row if linked(x))
+
+    for i in range(1, len(ordered)):
+        ordered[i] = reachable(ordered[i], ordered[i - 1])
+    for i in range(len(ordered) - 2, -1, -1):
+        ordered[i] = reachable(ordered[i], ordered[i + 1])
+    return tuple(ordered)
+
+
+def with_continuous_target(critique, *, scene_id, check_id, fps, rows, max_step, start, finish):
+    """Optional Q2 for one uncut track with independently marked endpoints.
+
+    Supply only plausible candidates for the same role. Do not merge two
+    objects sharing a coordinate. Bind via SceneStudy.preflight and retain
+    editorial review for identity, contact and the chosen motion bound.
+    """
+    from fractions import Fraction
+
+    require_text(scene_id, "track scene")
+    require_text(check_id, "track check")
+    _need(callable(critique) and type(fps) is int and fps > 0
+          and type(start) is int and type(finish) is int, "invalid track review")
+    path = continuous_positions(rows, max_step=max_step, start=start, finish=finish)
+    _need(len(path) >= 2, "track needs two frames")
+
+    def review(spec):
+        if type(spec) is not ProductionPackageSpec or any(len(row) != 1 for row in path):
+            return None
+        if not any(s.scene_id == scene_id and Fraction(str(s.duration_seconds)) * fps == len(path)
+                   for s in spec.scenes):
+            return None
+        if not any(q.target == f"scene:{scene_id}" and q.check_id == check_id
+                   and q.claim_authority == "HYPOTHESIS" and q.verification_status == "UNVERIFIED"
+                   for q in spec.qa_expectations):
+            return None
+        return critique(spec)
+
+    return review
+
+
 def parse_aggregate_r2(raw, *, request_sha256, reservation_id, correlation_id,
                        brief_id, brief_sha256, authorized_source_refs, concept_count):
     """Validate/derive logical R2 artifacts without asserting they ran separately."""
