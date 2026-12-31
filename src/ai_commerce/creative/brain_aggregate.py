@@ -329,6 +329,44 @@ class SceneStudy:
         return review
 
 
+def direct_review_gaps(*, original, readiness, manifest, video_sha256, check_id,
+                       start, stop, fps, time_base, samples):
+    """Return missing absolute [start, stop) ranges for one scene QA question.
+
+    The caller supplies the requested subrange and measured (frame, PTS) pairs
+    in presentation order, with PTS relative to video start. time_base is a
+    Fraction of a second per tick. Only use with zero-based constant-rate video.
+    An empty result says nothing about pixel content, contact or causation.
+    """
+    from fractions import Fraction
+
+    _need(type(start) is int and type(stop) is int and 0 <= start < stop
+          and type(fps) is int and fps > 0 and type(time_base) is Fraction
+          and 0 < time_base * fps <= 1 and type(samples) in (tuple, list),
+          "invalid review range or clock")
+    shot, offset, _, checks = direct_scene_at_frame(
+        original=original, readiness=readiness, manifest=manifest,
+        video_sha256=video_sha256, frame_index=start)
+    _need(manifest["video_verification"]["fps"] == fps
+          and offset + stop - start <= Fraction(str(shot.duration_seconds)) * fps
+          and type(check_id) is str and any(q.check_id == check_id for q in checks),
+          "review range does not match scene QA")
+    gaps = []
+    cursor = start
+    for sample in samples:
+        _need(type(sample) in (tuple, list) and len(sample) == 2, "invalid review sample")
+        index, pts = sample
+        _need(type(index) is int and type(pts) is int and pts >= 0
+              and cursor <= index < stop and abs(pts * time_base * fps - index) * 2 < 1,
+              "review sample out of order, range or clock")
+        if cursor < index:
+            gaps.append((cursor, index))
+        cursor = index + 1
+    if cursor < stop:
+        gaps.append((cursor, stop))
+    return tuple(gaps)
+
+
 def direct_scene_at_frame(*, original, readiness, manifest, video_sha256, frame_index):
     """Locate a decoded frame in an existing direct handoff for editorial review.
 

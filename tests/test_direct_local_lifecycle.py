@@ -477,6 +477,28 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
         if expected == "s1":
             assert checks and all(q.target == "scene:s1" and q.verification_status == "UNVERIFIED"
                                   for q in checks)
+    # A matching scene or two good endpoints do not cover the frames between.
+    from fractions import Fraction
+    from ai_commerce.creative.brain_aggregate import direct_review_gaps
+
+    check = direct_scene_at_frame(**args, frame_index=0)[3][0]
+    window = dict(args, start=0, stop=9, check_id=check.check_id, fps=2,
+                  time_base=Fraction(1, 1000), samples=[(0, 0), (8, 4000)])
+    assert direct_review_gaps(**window) == ((1, 8),)
+    assert direct_review_gaps(**{**window, "samples": []}) == ((0, 9),)
+    full = [(i, i * 500) for i in range(9)]
+    assert direct_review_gaps(**{**window, "samples": full}) == ()
+    assert direct_review_gaps(**{**window, "start": 2, "samples": full[3:5]}) == ((2, 3), (5, 9))
+    for change in ({"fps": 4}, {"fps": True}, {"stop": 10}, {"stop": 0},
+                   {"time_base": Fraction(1)}, {"check_id": "missing"},
+                   {"video_sha256": "0" * 64}, {"start": True},
+                   {"start": 8, "stop": 10, "samples": []}):
+        with pytest.raises(CreativeValidationError):
+            direct_review_gaps(**{**window, **change})
+    for bad in ([(1, 500), (1, 500)], [(2, 1000), (1, 500)], [(1, 250)], [(1, 750)],
+                [(9, 4500)], [(False, 0)], [(0, False)], [(0, -1)], [(0,)]):
+        with pytest.raises(CreativeValidationError):
+            direct_review_gaps(**{**window, "samples": bad})
     for change in ({"original": args["original"] + b" "}, {"video_sha256": "0" * 64},
                    {"frame_index": -1}, {"frame_index": True}, {"frame_index": 21}):
         with pytest.raises(CreativeValidationError):
@@ -489,6 +511,73 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
         with pytest.raises(CreativeValidationError, match="review scene mismatch"):
             direct_scene_at_frame(**{**args, "manifest": altered}, frame_index=0)
     assert events == ["critique", *assets]
+
+
+@pytest.mark.parametrize("question,initial,quick,action,result,release,end,criterion", [
+    ("Vì sao phiếu không rơi?", "Phiếu được tay đỡ giữa hai má kẹp mở", "Kẹp phiếu nhanh",
+     "Giữ mép giấy rõ, nhả cần để hai má khép trước khi rút tay đỡ",
+     "Hai má chạm giấy, tay còn đỡ", "Hạ tay đỡ ra khỏi khung", "Phiếu còn treo ở kẹp",
+     "Thấy má kẹp khép khi tay vẫn đỡ giấy"),
+    ("Giọt đến từ đâu?", "Đầu bơm cao hơn miếng mút khô", "Ấn bơm nhanh",
+     "Ấn chậm trong cùng khung với vòi và mút, giữ tới lúc giọt chạm mút",
+     "Giọt trên mút, tay còn ấn", "Thả tay khỏi đầu bơm", "Đầu bơm trở lên, mút còn vệt ướt",
+     "Thấy giọt rời vòi và chạm mút trước lúc nhả tay"),
+])
+def test_contact_study_input(direct, tmp_path, question, initial, quick, action, result, release, end, criterion):
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-05.v1", question=question,
+                              fit_reason="Người xem cần thấy lúc vật nhận tác động")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    body["r2"]["explore"][0].update(title="Kết quả", premise=end, visual_direction="Cận vật cuối")
+    body["r2"]["explore"][1].update(title="Điểm tiếp xúc", premise=result, visual_direction="Tay và vật")
+    body["r2"]["develop"]["edits"] = {"title": "Trước khi thả"}
+    body["r2"]["select"]["rationale"] = "Thấy cả hai vật."
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Quan sát", lighting_direction="Xiên bên",
+                physics_invariants=["Không thay vật"], temporal_invariants=["Chạm trước khi nhả"],
+                creative_freedoms=["Màu nền"])
+    for k, (s0, act, s1) in enumerate(((initial, quick, result), (result, release, end))):
+        plan["scenes"][k].update(duration_seconds=(2.5, 1.5)[k], state_s0=s0, action=act, state_s1=s1,
+                                 lighting="Hắt mềm", visual_style="Tự nhiên",
+                                 camera=dict(framing="Tay và vật", lens="50mm", movement="tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ trục và vật")
+    plan["script"][0]["delivery_notes"] = "Im lặng, làm nhanh"
+    plan["script"][1]["delivery_notes"] = "Im lặng, giữ kết quả sau khi nhả"
+    plan["qa_expectations"][0].update(criterion="Thấy kết quả", verification_method="Xem cuối cảnh")
+    body["r3"].update(production_spec=plan, hypotheses=["Suy ra từ kết quả"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["action"] = action
+    plan["script"][0]["delivery_notes"] = "Im lặng, chậm lại khi chạm và giữ đến điểm cắt"
+    plan["qa_expectations"][0].update(criterion=criterion, claim_authority="HYPOTHESIS",
+                                      verification_method="Inspect [24, 60) at 24 fps for contact before release.")
+    plan["qa_expectations"].append(dict(check_id="after", target="scene:s2", criterion=end,
+        verification_method="Inspect [60, 96) at 24 fps for release and rest.",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": criterion, "s2": release}
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1",
+                             critique=lambda spec: notes)
+    assert review(old) is None
+    assert review(ProductionPackageSpec.from_dict(plan)) == notes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == notes
 
 
 def test_script_first_invalid_settings_do_not_create_scenes(direct, tmp_path):
