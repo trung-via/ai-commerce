@@ -19520,7 +19520,7 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
             if value is None:
                 raise r.GitHubReadBlocked("GITHUB_READ_FAILED")
             return value
-        match = re.fullmatch(re.escape(api) + r"/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)/jobs", url)
+        match = re.fullmatch(re.escape(api) + r"/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)/jobs(?:\?per_page=100)?", url)
         if match is not None:
             return jobs.get((int(match[1]), int(match[2])), {"total_count": 0, "jobs": []})
         if url == f"{api}/actions/workflows/brain-pass-auto-merge.yml/runs?per_page=30":
@@ -19596,6 +19596,11 @@ def project_workflow_completion_ingress(flat05, monkeypatch):
     )
 
 
+def _live_cutover_job(row, completed_at, *, job_id=None):
+    return {"id": job_id or row["id"] * 10, "run_id": row["id"], "run_attempt": row["run_attempt"],
+            "head_sha": row["head_sha"], "status": "completed", "completed_at": completed_at}
+
+
 def _establish_live_completion_floor(f, monkeypatch, *, page=1):
     cutoff = int(r._timestamp("2026-12-30T12:00:00Z"))
     scope = f.raw["ui_delivery"][r._STANDING_EF02]
@@ -19630,18 +19635,25 @@ def test_live_completion_floor_preserves_historical_pending_no_tab_and_fresh_exa
     f.add_run(dict(unknown, updated_at="2026-12-30T13:00:00Z"), attempt_row=unknown)
     assert f.tick().code == "PROJECT_DECISION_WAITING"
     # Equal precision-boundary second is also not evidence of a later event.
-    f.add_run(dict(_workflow_completion_run(4004), updated_at="2026-12-30T12:00:00Z"))
+    equal = f.add_run(dict(_workflow_completion_run(4004), updated_at="2026-12-30T12:00:00Z"))
+    f.jobs[(4004,1)] = {"total_count": 1, "jobs": [_live_cutover_job(equal, "2026-12-30T12:00:00Z")]}
     assert f.tick().code == "PROJECT_DECISION_WAITING"
     with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
         rows = {r.Journal._read_decision_demand(db, did).coverage[0].identity.object_id:
                 r.Journal._read_decision_demand(db, did).classification
                 for did, in db.execute("SELECT decision_id FROM decision_demands")}
-        assert rows == {4000: "DECISION_NEEDED", 4002: "UNCLASSIFIED",
-                        4003: "UNCLASSIFIED", 4004: "UNCLASSIFIED"}
+        assert rows == {4000: "DECISION_NEEDED", 4002: "UNCLASSIFIED", 4004: "UNCLASSIFIED"}
+        key = next(r.Journal._read_decision_demand(db, did).coverage[0].event_key
+                   for did, in db.execute("SELECT decision_id FROM decision_demands")
+                   if r.Journal._read_decision_demand(db, did).coverage[0].identity.object_id==4004)
+        receipt = json.loads(db.execute("SELECT record FROM events WHERE event_key=?", (key,)).fetchone()[0])
+        assert receipt["evidence"]["quiet_completion"]["basis"] == "BOUNDARY_PRECISION"
+        assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (4,)
         assert r._unreserved_project_demands(db, False, through=1, project_only=True).fetchone() is None
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is None
     # A run created long before cutover but completing later is truly fresh.
-    f.add_run(dict(_workflow_completion_run(4005, conclusion="failure"), updated_at="2026-12-30T12:00:01Z"))
+    fresh = f.add_run(dict(_workflow_completion_run(4005, conclusion="failure"), updated_at="2026-12-30T12:00:01Z"))
+    f.jobs[(4005, 1)] = {"total_count": 1, "jobs": [_live_cutover_job(fresh, "2026-12-30T12:00:01Z")]}
     assert f.tick().code == "CHROME_NOT_READY"
     with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
         only, = list(r._unreserved_project_demands(db, False, through=1, project_only=True))
@@ -19669,6 +19681,7 @@ def test_live_completion_floor_recovers_crash_source_with_exact_attempt_metadata
     f = project_workflow_completion_ingress
     _establish_live_completion_floor(f, monkeypatch)
     original = f.add_run(dict(_workflow_completion_run(4010), updated_at=updated_at))
+    f.jobs[(4010, 1)] = {"total_count": 1, "jobs": [_live_cutover_job(original, updated_at)]}
     def crash(*args, **kwargs):
         raise SimulatedWakeHubCrash()
     with monkeypatch.context() as patch:
@@ -19678,11 +19691,137 @@ def test_live_completion_floor_recovers_crash_source_with_exact_attempt_metadata
     f.pages[1].remove(original)
     f.calls.clear()
     assert f.tick().code == ("CHROME_NOT_READY" if expected == "DECISION_NEEDED" else "PROJECT_DECISION_WAITING")
-    assert any("/runs/4010/attempts/1" in url for url in f.calls)
+    assert any("/runs/4010/attempts/1" in url for url in f.calls) == (expected == "DECISION_NEEDED")
     with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
         did, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
         assert r.Journal._read_decision_demand(db, did).classification == expected
         assert db.execute("SELECT count(*) FROM execution_source_events").fetchone() == (1,)
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is None
+
+
+def test_live_completion_missing_metadata_retries_one_source_and_does_not_starve_live_run(
+    project_workflow_completion_ingress, monkeypatch,
+):
+    f = project_workflow_completion_ingress
+    _establish_live_completion_floor(f, monkeypatch)
+    old1 = _workflow_completion_run(4021); old1.pop("updated_at")
+    old2 = _workflow_completion_run(4022); old2.pop("updated_at")
+    f.add_run(old1); f.add_run(old2)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, decisions, _):
+        assert not decisions
+        original = dict(db.execute("SELECT source_key, source_event FROM execution_source_events"))
+        assert len(original) == 2
+    attempts = set()
+    for _ in range(4):
+        f.calls.clear()
+        assert f.tick().code == "PROJECT_DECISION_WAITING"
+        reads = [url for url in f.calls if re.search(r"/runs/402[12]/attempts/1$", url)]
+        assert len(reads) == 1
+        attempts.add(reads[0])
+    assert len(attempts) == 2
+    # Independent run creation after floor proves live completion even without updated_at.
+    fresh = _workflow_completion_run(4023, created_at="2026-12-30T12:00:01Z", conclusion="failure")
+    fresh.pop("updated_at"); f.add_run(fresh)
+    assert f.tick().code == "CHROME_NOT_READY"
+    demand, _, delivered, _ = f.deliver_next(through=0)
+    assert demand.coverage[0].identity.object_id == 4023 and delivered.status == "UI_TURN_OBSERVED"
+    # Old-created incomplete exact attempt may later prove actual job completion after floor.
+    # No recreated source proof/identity and exactly one live decision for that attempt.
+    f.attempts[(4021, 1)] = dict(old1, updated_at="2026-12-30T12:06:00Z")
+    f.jobs[(4021, 1)] = {"total_count": 1, "jobs": [_live_cutover_job(old1, "2026-12-30T12:05:00Z")]}
+    for _ in range(2):
+        if f.tick().code == "CHROME_NOT_READY":
+            break
+    else:
+        pytest.fail("pending source never became eligible")
+    demand, _, delivered, _ = f.deliver_next(through=0)
+    assert demand.coverage[0].identity.object_id == 4021 and delivered.status == "UI_TURN_OBSERVED"
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
+        assert db.execute("SELECT count(*) FROM decision_demands").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM project_wakes").fetchone() == (2,)
+        actual = dict(db.execute("SELECT source_key, source_event FROM execution_source_events"))
+        assert {key: actual[key] for key in original} == original
+
+
+@pytest.mark.parametrize("mode, expected", [
+    ("missing-update-jobs-live", "LIVE"),
+    ("partial-inventory-old", "UNVERIFIED"),
+    ("wrong-attempt", "UNVERIFIED"),
+    ("wrong-head", "UNVERIFIED"),
+    ("invalid-time", "UNVERIFIED"),
+    ("updated-before-created", "UNVERIFIED"),
+    ("equal-second-job", "AMBIGUOUS"),
+    ("equal-second-update-missing-jobs", "UNVERIFIED"),
+])
+def test_exact_workflow_timing_rejects_ambiguous_metadata_and_accepts_actual_job_completion(mode, expected):
+    floor = int(r._timestamp("2026-12-30T12:00:00Z"))
+    row = dict(_workflow_completion_run(4030), updated_at="2026-12-30T12:10:00Z")
+    jobs = {"total_count": 1, "jobs": [_live_cutover_job(row, "2026-12-30T12:05:00Z")]}
+    if mode == "missing-update-jobs-live":
+        row.pop("updated_at")
+    elif mode == "partial-inventory-old":
+        jobs = {"total_count": 2, "jobs": [_live_cutover_job(row, "2026-12-30T11:59:00Z")]}
+    elif mode == "wrong-attempt":
+        jobs["jobs"][0]["run_attempt"] = 2
+    elif mode == "wrong-head":
+        jobs["jobs"][0]["head_sha"] = "a" * 40
+    elif mode == "invalid-time":
+        jobs["jobs"][0]["completed_at"] = "invalid"
+    elif mode == "updated-before-created":
+        row["updated_at"] = "2026-12-08T00:00:00Z"
+    elif mode == "equal-second-job":
+        jobs["jobs"][0]["completed_at"] = "2026-12-30T12:00:00Z"
+    elif mode == "equal-second-update-missing-jobs":
+        row["updated_at"] = "2026-12-30T12:00:00Z"
+        jobs = {"total_count": 0, "jobs": []}
+    proof = r._extract_workflow_completed_proof(row, r._HOSTOPS_REPOSITORY_ID)
+    actual, observation = r._workflow_completion_live_timing(row, proof, floor, lambda: jobs)
+    assert actual == expected
+    if expected == "AMBIGUOUS":
+        assert observation["basis"] == "BOUNDARY_PRECISION"
+    else:
+        assert observation is None
+
+
+def test_live_cutover_metadata_only_update_has_durable_historical_completion_observation(
+    project_workflow_completion_ingress, monkeypatch,
+):
+    f = project_workflow_completion_ingress
+    cutoff, _ = _establish_live_completion_floor(f, monkeypatch)
+    old = f.add_run(dict(_workflow_completion_run(4031), updated_at="2026-12-30T12:15:00Z"))
+    f.jobs[(4031,1)] = {"total_count": 2, "jobs": [
+        _live_cutover_job(old, "2026-12-30T11:59:00Z", job_id=1),
+        _live_cutover_job(old, "2026-12-30T11:59:59Z", job_id=2),
+    ]}
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
+        did, = db.execute("SELECT decision_id FROM decision_demands").fetchone()
+        demand = r.Journal._read_decision_demand(db, did)
+        assert demand.classification == "UNCLASSIFIED"
+        key = demand.coverage[0].event_key
+        original = db.execute("SELECT record FROM events WHERE event_key=?", (key,)).fetchone()[0]
+        proof = json.loads(original)["evidence"]["quiet_completion"]
+        assert proof["basis"] == "ALL_JOBS_BEFORE" and proof["cutover"]["live_after"] == cutoff
+        assert proof["payload_sha256"] == demand.coverage[0].payload_sha256
+        assert proof["jobs"] == f.jobs[(4031,1)]["jobs"] and proof["total_count"] == 2
+        identity = demand.coverage[0].identity
+        event = r.Event(**json.loads(original)["event"])
+        for invalid in (dict(proof, cutover_sha256="a"*64), dict(proof, total_count=3),
+                        dict(proof, jobs=[dict(proof["jobs"][0], run_attempt=2), proof["jobs"][1]]),
+                        dict(proof, payload_sha256="a"*64)):
+            with pytest.raises(r.RuntimeHold):
+                r._validate_quiet_workflow_completion({"quiet_completion": invalid}, identity, event)
+    # A later clear does not mutate original per-source observation.
+    with monkeypatch.context() as patch:
+        patch.setattr(r.time, "time", lambda: cutoff+86400)
+        with f.runtime.journal.locked(f.registration, execution_owner=f.runtime.principal) as (txn, _):
+            txn.write_standing_cursor(r._read_standing_cursor(txn.connection), clear_approval=4002, live_only=True)
+    assert f.tick().code == "PROJECT_DECISION_WAITING"
+    with f.runtime.journal._registered_snapshot(f.registration, f.runtime.principal) as (db, _, _, _):
+        assert db.execute("SELECT record FROM events WHERE event_key=?", (key,)).fetchone() == (original,)
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='project_wakes'").fetchone() is None
 
 
