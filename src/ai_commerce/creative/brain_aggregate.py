@@ -23,6 +23,76 @@ def _hash(value):
     return sha256_bytes(canonical_bytes(value))
 
 
+def layer_orders(layers, cues):
+    """Possible near-to-far orders of three rigid, depth-separated layers.
+
+    A cue is (front, back, basis). Only a directly observed contour interruption
+    between the named layers counts. A pointer or other overlay is not the
+    indicated surface. This is a finite consistency check, not depth recovery.
+    """
+    from itertools import permutations
+
+    _need(type(layers) is tuple and len(layers) == 3, "three layers required")
+    for name in layers:
+        require_text(name, "layer name")
+    _need(len({_norm(name) for name in layers}) == 3, "duplicate layer")
+    _need(type(cues) is tuple, "frozen layer cues required")
+    for cue in cues:
+        _need(type(cue) is tuple and len(cue) == 3 and cue[0] in layers and cue[1] in layers
+              and cue[0] != cue[1] and cue[2] in ("CONTOUR", "OVERLAY", "UNKNOWN"), "invalid layer cue")
+    edges = [(a, b) for a, b, basis in cues if basis == "CONTOUR"]
+    return tuple(p for p in permutations(layers) if all(p.index(a) < p.index(b) for a, b in edges))
+
+
+def with_layer_reveal(critique, *, layers, before, after, reverse, first_shot, second_shot, cut,
+                      first_note, second_note, check_id, criterion):
+    """Opt-in SceneStudy critique for a reveal across a cut between stationary layers.
+
+    Supply the intended order in the first view, with the divider in the middle.
+    Set reverse only for a documented opposite view of the same fixed layout.
+    Supply both reviewed shot cards and their cut independently of the candidate.
+    A reviewer still needs to verify identity, camera position and cue provenance.
+    """
+    from .models import ProductionScene, SceneTransition
+
+    _need(type(first_shot) is ProductionScene and type(second_shot) is ProductionScene
+          and type(cut) is SceneTransition and cut.kind == "cut"
+          and (cut.from_scene_id, cut.to_scene_id) == (first_shot.scene_id, second_shot.scene_id),
+          "invalid layer cut")
+    first_id, second_id = first_shot.scene_id, second_shot.scene_id
+    for value in (first_note, second_note, check_id, criterion):
+        require_text(value, "layer reveal reference")
+    _need(callable(critique) and type(reverse) is bool and first_id != second_id, "invalid layer reveal")
+    initial = layer_orders(layers, before)
+    final = layer_orders(layers, after)
+    expected = layers[::-1] if reverse else layers
+    divider = layers[1]
+    # Require an actual divider cue before the cut and an alternative in which
+    # both objects are on the same side. The second view must stand on its own.
+    anchored = any(basis == "CONTOUR" and divider in (a, b) for a, b, basis in before)
+    # An unreviewed edge could already give away the answer in the first view.
+    reviewed = all(basis != "UNKNOWN" for _, _, basis in before + after)
+    reveal = (reviewed and anchored and layers in initial and any(p[1] != divider for p in initial)
+              and final == (expected,))
+
+    def review(spec):
+        if not reveal or type(spec) is not ProductionPackageSpec:
+            return None
+        if cut not in spec.transitions or not any(
+                a == first_shot and b == second_shot for a, b in zip(spec.scenes, spec.scenes[1:])):
+            return None
+        for identity, note in ((first_id, first_note), (second_id, second_note)):
+            if [s.delivery_notes for s in spec.script if s.scene_id == identity] != [note]:
+                return None
+        if not any(q.target == f"scene:{second_id}" and q.check_id == check_id
+                   and q.claim_authority == "HYPOTHESIS" and q.verification_status == "UNVERIFIED"
+                   and q.criterion == criterion for q in spec.qa_expectations):
+            return None
+        return critique(spec)
+
+    return review
+
+
 def _norm(value):
     return unicodedata.normalize("NFKC", value).strip().casefold()
 
