@@ -1,0 +1,22 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "scene-dub",
+  "sources": [
+    "src/ai_commerce/scene_dub/scene_dub.py",
+    "src/ai_commerce/scene_dub/local_input.py",
+    "src/ai_commerce/scene_dub/scene_analysis.py",
+    "src/ai_commerce/scene_dub/voice_jobs.py",
+    "src/ai_commerce/scene_dub/consumer.py"
+  ],
+  "tests": [
+    "tests/test_scene_dub.py",
+    "tests/test_scene_dub_local_input.py",
+    "tests/test_scene_dub_scene_analysis.py",
+    "tests/test_scene_dub_voice_jobs.py",
+    "tests/test_scene_dub_render.py",
+    "tests/test_scene_dub_consumer.py"
+  ],
+  "acs": ["SCENEDUB.sd01"],
+  "consumers": [],
+  "contracts": []
+}

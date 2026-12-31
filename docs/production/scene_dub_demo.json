@@ -1,0 +1,14 @@
+{
+  "cast":{"Chỉ huy":"demo_low","Kỹ thuật":"demo_bright"},
+  "cuts":[
+    {"scene_id":"alarm","source":"story.mp4","in_ms":3000,"duration_ms":3000,
+     "lines":[{"role":"Chỉ huy","from_ms":100,"to_ms":2700,"text":"Ai cho phép mở cổng liên chiều?"}]},
+    {"scene_id":"confess","source":"story.mp4","in_ms":0,"duration_ms":3000,
+     "lines":[{"role":"Kỹ thuật","from_ms":150,"to_ms":2500,"text":"Em chỉ bấm tìm chìa khóa thôi mà."}]},
+    {"scene_id":"reaction","source":"story.mp4","in_ms":6000,"duration_ms":2000,
+     "lines":[{"role":"Chỉ huy","from_ms":0,"to_ms":1100,"text":"Thế nó đâu?"}]},
+    {"scene_id":"reveal","source":"tag.mp4","in_ms":0,"duration_ms":2000,
+     "sku":"DEMO-TAG","callback":"Móc khóa kêu ngay trên thắt lưng chỉ huy.",
+     "lines":[{"role":"Kỹ thuật","from_ms":500,"to_ms":1800,"text":"Dạ, bên hông sếp."}]}
+  ]
+}
