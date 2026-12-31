@@ -11,7 +11,8 @@ import tempfile
 import wave
 
 RATE = 48000
-SCHEMA = "SceneDubVoiceReceipt.v1"
+CACHE_SCHEMA = "SceneDubVoiceReceipt.v1"
+SCHEMA = "SceneDubVoiceReceipt.v2"
 STOCK_VOICES = {"stock_mai_anh": "Mai Anh", "stock_thien_minh": "Thiện Minh"}
 MAX_FRAMES = RATE * 180
 MAX_BYTES = MAX_FRAMES * 2 + 65536
@@ -93,17 +94,30 @@ def _receipt(job, payload, identity):
     stats = inspect_wav(payload)
     if stats["frames"] > _capacity(job):
         raise ValueError("VOICE_WAV_OVER_WINDOW")
-    return {"schema": SCHEMA, "key": cache_key(job, identity),
+    role = job.get("role")
+    if not isinstance(role, str) or not role.strip():
+        raise ValueError("VOICE_ROLE_REQUIRED")
+    return {"schema": SCHEMA, "key": cache_key(job, identity), "role": role,
             "request": request_for(job, identity), "audio": stats,
             "delivery_applied": "stock_preset_only", "filename": job["wav"],
-            "window_samples": _capacity(job)}
+            "window_samples": _capacity(job),
+            "start_sample": job.get("start_sample"), "end_sample": job.get("end_sample"),
+            "start_ms": job.get("start_ms"), "end_ms": job.get("end_ms")}
 
 
-def validate_receipt(job, wav_path, receipt, identity):
-    """Explicit expected identity and current job must match the exact WAV bytes."""
+def read_verified_snapshot(job, wav_path, receipt, identity):
+    """Read each file once, validate current job and return exact consumed PCM."""
+    receipt_sha = None
     if isinstance(receipt, (str, Path)):
-        with Path(receipt).open("rb") as f:
-            receipt = json.loads(f.read(65537).decode("utf-8"))
+        sidecar = Path(receipt)
+        if sidecar.is_symlink() or not sidecar.is_file():
+            raise ValueError("VOICE_RECEIPT_FILE_INVALID")
+        with sidecar.open("rb") as f:
+            raw = f.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("VOICE_RECEIPT_TOO_LARGE")
+        receipt_sha = _digest(raw)
+        receipt = json.loads(raw.decode("utf-8"))
     path = Path(wav_path)
     if path.is_symlink() or not path.is_file() or path.name != job["wav"]:
         raise ValueError("VOICE_FILE_INVALID")
@@ -111,7 +125,14 @@ def validate_receipt(job, wav_path, receipt, identity):
         payload = f.read(MAX_BYTES + 1)
     if _receipt(job, payload, identity) != receipt:
         raise ValueError("VOICE_RECEIPT_MISMATCH")
-    return receipt
+    with wave.open(BytesIO(payload), "rb") as f:
+        pcm = f.readframes(f.getnframes())
+    return receipt, pcm, receipt_sha
+
+
+def validate_receipt(job, wav_path, receipt, identity):
+    """Compatibility API for a validated receipt, with no separate read."""
+    return read_verified_snapshot(job, wav_path, receipt, identity)[0]
 
 
 def _exclusive(path, payload):
@@ -139,6 +160,8 @@ def generate_jobs(jobs, cache_dir, out_dir, producer, identity):
     for job in rows:
         request_for(job, identity)
         _capacity(job)
+        if not isinstance(job.get("role"), str) or not job["role"].strip():
+            raise ValueError("VOICE_ROLE_REQUIRED")
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=False)
     receipts = []
@@ -157,7 +180,7 @@ def generate_jobs(jobs, cache_dir, out_dir, producer, identity):
                 payload = f.read(MAX_BYTES + 1)
             with sidecar.open("rb") as f:
                 stored = json.loads(f.read(65537).decode("utf-8"))
-            expected = {"schema": SCHEMA, "key": key,
+            expected = {"schema": CACHE_SCHEMA, "key": key,
                         "request": request_for(job, identity), "audio": inspect_wav(payload)}
             if stored != expected:
                 raise ValueError("VOICE_CACHE_MISMATCH")
@@ -167,7 +190,7 @@ def generate_jobs(jobs, cache_dir, out_dir, producer, identity):
             stats = inspect_wav(payload)
             # A long generated cue remains available for diagnosis, but may not
             # be materialized into an insufficient timing window.
-            stored = {"schema": SCHEMA, "key": key,
+            stored = {"schema": CACHE_SCHEMA, "key": key,
                       "request": request_for(job, identity), "audio": stats}
             _exclusive(wav, payload)
             _exclusive(sidecar, _json(stored))

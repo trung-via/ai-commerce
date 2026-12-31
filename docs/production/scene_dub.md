@@ -18,11 +18,13 @@ Python 3.11+, FFmpeg/ffprobe và libx264. Cài package từ repo theo môi trư�
 
 ```text
 python -m ai_commerce.scene_dub.scene_dub docs/production/scene_dub_demo.json
-python -m ai_commerce.scene_dub.scene_dub PATH/brief.json --prepare PATH/wav PATH/new-output
+python -m ai_commerce.scene_dub.scene_dub PATH/brief.json --prepare PATH/wav PATH/new-output --voice-identity PATH/identity.json
 python -m pytest tests/test_scene_dub.py tests/test_scene_dub_local_input.py tests/test_scene_dub_scene_analysis.py tests/test_scene_dub_voice_jobs.py tests/test_scene_dub_render.py tests/test_scene_dub_consumer.py -q
 ```
 
 Với dữ liệu thật, để brief, media, WAV và output trong thư mục riêng ngoài Git. `in_ms` là vị trí nguồn; `from_ms/to_ms` là mốc tương đối trong cảnh. Mỗi vai giữ đúng giọng, cue khi quá thời lượng phải sửa thoại; không kéo giả nhịp. Giữ im lặng có chủ đích. Dùng clip output và `preview_kwargs.json` cùng quyền hiện có khi gọi consumer. Không coi fixture, render receipt hoặc preview là nghiệm thu chất lượng.
+
+Voice prepare requires the expected producer identity JSON and exact per-cue SceneDubVoiceReceipt.v2 sidecars beside WAV files. The renderer consumes the validated byte snapshot; old v1 output receipts are historical only (the v1 audio cache remains reusable). Test fixtures require the explicit Python-only synthetic_fixture flag and cannot be prepared by the CLI. Receipts bind bytes/job provenance, not subjective speech quality or cryptographic authentication.
 
 ## Kiểm định sáng tạo
 

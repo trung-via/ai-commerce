@@ -7,6 +7,8 @@ import wave
 from pathlib import Path
 from fractions import Fraction
 
+from ai_commerce.scene_dub.voice_jobs import read_verified_snapshot
+
 RATE = 48000
 FPS = 24
 SAMPLES_PER_FRAME = RATE // FPS
@@ -101,19 +103,23 @@ def stamp(ms):
     return f"{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}"
 
 
-def soundtrack(p, wav_dir):
+def soundtrack(p, wav_dir, *, voice_identity, synthetic_fixture=False):
+    """Mix only verified PCM snapshots; never reopen mutable source WAV paths."""
+    check(isinstance(voice_identity, dict) and bool(voice_identity.get("model"))
+          and bool(voice_identity.get("version")), "VOICE_IDENTITY_REQUIRED")
+    is_fixture = voice_identity["model"] == "offline-test-fixture"
+    check(type(synthetic_fixture) is bool and synthetic_fixture == is_fixture,
+          "VOICE_SYNTHETIC_FIXTURE_EXPLICIT")
     track = bytearray(p["duration_samples"] * 2)
+    receipts = []
     for job in p["jobs"]:
-        with wave.open(str(wav_dir / job["wav"]), "rb") as f:
-            check((f.getnchannels(), f.getsampwidth(), f.getframerate()) == (1, 2, RATE),
-                  "expected mono PCM16 48kHz")
-            n = f.getnframes()
-            check(0 < n <= (job["end_sample"]-job["start_sample"]), "rewrite long or empty cue")
-            data = f.readframes(n)
-            check(len(data) == 2*n and any(data), "silent or truncated cue")
-            at = job["start_sample"]*2
-            track[at:at+len(data)] = data
-    return track
+        path = wav_dir / job["wav"]
+        receipt, data, receipt_sha = read_verified_snapshot(
+            job, path, path.with_suffix(".json"), voice_identity)
+        at = job["start_sample"] * 2
+        track[at:at+len(data)] = data
+        receipts.append({"receipt": receipt, "receipt_sha256": receipt_sha})
+    return track, receipts
 
 
 def probe(path):
@@ -140,11 +146,10 @@ def verify_video(path, frames, *, audio=False):
           if audio else len(a) == 0, "unexpected audio stream")
 
 
-def prepare(spec, root, wav_dir, out, *, voice_validator=None):
+def prepare(spec, root, wav_dir, out, *, voice_identity=None, synthetic_fixture=False):
     p = plan(spec)
-    if voice_validator is not None:
-        voice_validator(p, wav_dir)
-    track = soundtrack(p, wav_dir)
+    track, voice_receipts = soundtrack(p, wav_dir, voice_identity=voice_identity,
+                                      synthetic_fixture=synthetic_fixture)
     out.mkdir(parents=True, exist_ok=False)
     assets = {}
     for i, edit in enumerate(p["edits"]):
@@ -187,7 +192,8 @@ def prepare(spec, root, wav_dir, out, *, voice_validator=None):
     result = dict(status="PREVIEW_ONLY", assembled_preview=str(assembled.resolve()),
                   duration_frames=p["duration_frames"], duration_samples=p["duration_samples"],
                   audio_wav=str(audio.resolve()), subtitles_srt=str(subs.resolve()),
-                  affiliate=p["affiliate"], already_assembled=True)
+                  affiliate=p["affiliate"], already_assembled=True,
+                  voice_receipts=voice_receipts, synthetic_fixture=synthetic_fixture)
     if p["affiliate"]:
         result.update(product=p["product"], payoff_frames=p["payoff_frames"])
     args = dict(imported_preview=True, scene_assets=assets, allow_motion=True, silence=False,
@@ -202,9 +208,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("spec", type=Path)
     parser.add_argument("--prepare", nargs=2, type=Path, metavar=("WAV_DIR", "OUTPUT"))
+    parser.add_argument("--voice-identity", type=Path, help="Expected voice producer identity JSON (required with --prepare)")
     options = parser.parse_args()
     brief = json.loads(options.spec.read_text(encoding="utf8"))
     if options.prepare:
-        prepare(brief, options.spec.parent, *options.prepare)
+        if options.voice_identity is None:
+            parser.error("--prepare requires --voice-identity")
+        identity = json.loads(options.voice_identity.read_text(encoding="utf8"))
+        prepare(brief, options.spec.parent, *options.prepare, voice_identity=identity)
     else:
         print(json.dumps(plan(brief), ensure_ascii=False, indent=2))

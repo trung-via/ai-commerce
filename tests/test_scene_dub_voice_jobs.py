@@ -30,7 +30,7 @@ def wav(rate=48000, frames=480, silent=False, channels=1, width=2):
 
 
 def job(**changes):
-    row = {"wav": "cue_001.wav", "text": "Kiểm tra.", "voice_id": "stock_mai_anh",
+    row = {"wav": "cue_001.wav", "role": "A", "text": "Kiểm tra.", "voice_id": "stock_mai_anh",
            "delivery": "neutral", "start_sample": 0, "end_sample": 4800}
     row.update(changes)
     return row
@@ -66,7 +66,7 @@ class VoiceJobsTest(unittest.TestCase):
         receipt, = generate_jobs([a], self.cache, out, self.produce, IDENTITY)
         f = out/a["wav"]
         for edit in (dict(a, voice_id="stock_thien_minh"), dict(a, text="Khác."),
-                     dict(a, delivery="urgent"), dict(a, end_sample=4810)):
+                     dict(a, delivery="urgent"), dict(a, end_sample=4810), dict(a, role="B")):
             with self.assertRaisesRegex(ValueError, "VOICE_RECEIPT_MISMATCH"):
                 validate_receipt(edit, f, receipt, IDENTITY)
         with self.assertRaisesRegex(ValueError, "VOICE_RECEIPT_MISMATCH"):
