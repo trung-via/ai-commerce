@@ -11447,7 +11447,12 @@ $out | ConvertTo-Json -Compress
         self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
         scope = project.raw["ui_delivery"][runtime._STANDING_EF02]
         with closing(sqlite3.connect(journal)) as db:
-            self.assertEqual(runtime._read_standing_cursor(db), {
+            cursor = runtime._read_standing_cursor(db)
+            live_after = cursor.pop("live_after")
+            self.assertIs(type(live_after), int)
+            self.assertGreater(live_after, 0)
+            self.assertLessEqual(live_after, int(runtime.time.time()))
+            self.assertEqual(cursor, {
                 "scope": runtime._project_workflow_completion_scope(project.registration, scope),
                 "page": 1, "offset": 0, "clear": {"through": 35, "approval_comment_id": 1001},
             })
@@ -11477,6 +11482,7 @@ $out | ConvertTo-Json -Compress
         original = records()
         self.assertEqual(sum(json.loads(row[-1])["phase"] == "SEND_RESERVED" for row in original["project_wakes"]), 32)
         marker = {"through": 36, "approval_comment_id": 1001}
+        original_live_after = []
 
         def stop(pid, created, executable, owner, reserve):
             reserve()
@@ -11490,7 +11496,9 @@ $out | ConvertTo-Json -Compress
         def lost_reply(nonce):
             self.stop_effect.assert_called_once_with(123, 456)
             with closing(sqlite3.connect(journal.path)) as db:
-                self.assertEqual(runtime._read_standing_cursor(db)["clear"], marker)
+                cursor = runtime._read_standing_cursor(db)
+                self.assertEqual(cursor["clear"], marker)
+                original_live_after.append(cursor["live_after"])
                 self.assertEqual(list(runtime._unfinished_project_wakes(db, through=36)), [])
                 self.assertEqual(list(runtime._unreserved_project_demands(db, True, through=36, project_only=True)), [])
             self.assertEqual(records(), original)
@@ -11509,7 +11517,9 @@ $out | ConvertTo-Json -Compress
         self.approval["comment"]["id"] = 1000
         self.assertEqual(self.dispatch()["code"], "PROJECT_EF02_SCOPE_CONFIGURED")
         with closing(sqlite3.connect(journal.path)) as db:
-            self.assertEqual(runtime._read_standing_cursor(db)["clear"], marker)
+            cursor = runtime._read_standing_cursor(db)
+            self.assertEqual(cursor["clear"], marker)
+            self.assertEqual([cursor["live_after"]], original_live_after)
             self.assertEqual(list(runtime._unreserved_project_demands(db, True, through=36, project_only=True)),
                              [(fresh.decision_id,)])
         self.assertEqual({table: rows[:len(original[table])] for table, rows in records().items()}, original)

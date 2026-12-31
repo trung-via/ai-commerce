@@ -1246,6 +1246,8 @@ class GitHubEventSource:
         self.project_request_fingerprint: str | None = None
         self.project_report: dict | None = None
         self.workflow_completion_record_only = False
+        self.workflow_completion_timing = "LIVE"
+        self.workflow_completion_observation = None
         self.workflow_completion_live_dependency = None
         self.workflow_completion_gate_dependency = None
         self.project_diagnostic: str | None = None
@@ -1575,6 +1577,8 @@ class GitHubEventSource:
                                  gate_coverage=None) -> SourceEvent | None:
         self.verified_event = None
         self.workflow_completion_record_only = False
+        self.workflow_completion_timing = "LIVE"
+        self.workflow_completion_observation = None
         self.workflow_completion_live_dependency = None
         self.workflow_completion_gate_dependency = None
         self.project_request_fingerprint = self.project_report = self.project_diagnostic = None
@@ -1646,13 +1650,18 @@ class GitHubEventSource:
                 if _timestamp(attempt_proof["created_at"]) < cutover_ts:
                     self.project_diagnostic = "WORKFLOW_COMPLETION_BEFORE_CUTOVER"
                     continue
+                timing, observation = _workflow_completion_live_timing(
+                    attempt_row, attempt_proof, cursor.get("live_after"),
+                    lambda: self.reader.read_json(attempt_url + "/jobs?per_page=100", token))
                 disposition = self._gha02_completion_disposition(
                     root, token, attempt_proof, row, attempt_row, runs, admitted_runs, cutover_ts, live_runs,
                     gate_coverage=gate_coverage)
-                if disposition == "DEFER":
+                if disposition == "DEFER" and timing == "LIVE":
                     continue
                 self.project_diagnostic = None
                 self.workflow_completion_record_only = disposition == "RECORD_ONLY"
+                self.workflow_completion_timing = timing
+                self.workflow_completion_observation = observation
                 identity = SourceIdentity(_WORKFLOW_COMPLETED, REPOSITORY, attempt_proof["run_id"],
                                           attempt_proof["run_attempt"], repository_id=repo_id)
                 payload_sha = digest(attempt_proof)
@@ -3705,6 +3714,117 @@ def _validate_workflow_completed_proof(proof: object, *, code: str = "EXECUTION_
         raise RuntimeHold(code) from None
 
 
+def _workflow_completion_live_timing(row: dict, proof: dict, live_after: int | None,
+                                     read_jobs: Callable[[], dict]) -> tuple[str, dict | None]:
+    """Exact attempt timing, not a mutable listing timestamp or an age-based TTL.
+
+    A post-cutover creation proves completed work is new. For an earlier-created
+    attempt a later mutable updated_at can be metadata only. One bounded exact
+    jobs read establishes actual post-cutover job activity, or all-job history.
+    Unproven timing never becomes a terminal classification or native eligibility.
+    """
+    if live_after is None:
+        return "LIVE", None
+    created_at = proof["created_at"]
+    created = _timestamp(created_at)
+    updated_at = row.get("updated_at")
+    try:
+        updated = _timestamp(updated_at)
+    except RegistrationBlocked:
+        updated_at = updated = None
+    if updated is not None and updated < created:
+        return "UNVERIFIED", None
+    if created > live_after:
+        return "LIVE", None
+    if updated is not None and updated < live_after:
+        return "HISTORICAL", {"basis": "EXACT_UPDATED_BEFORE", "created_at": created_at,
+                              "updated_at": updated_at, "jobs": [], "total_count": 0}
+    try:
+        data = read_jobs()
+    except (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError, KeyError):
+        return "UNVERIFIED", None
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    total = data.get("total_count") if isinstance(data, dict) else None
+    if (not isinstance(jobs, list) or not 0 < len(jobs) <= 100
+            or type(total) is not int or total < len(jobs)):
+        return "UNVERIFIED", None
+    observed, seen = [], set()
+    for job in jobs:
+        if (not isinstance(job, dict) or not _github_id(job.get("id")) or job["id"] in seen
+                or job.get("run_id") != proof["run_id"] or job.get("run_attempt") != proof["run_attempt"]
+                or job.get("head_sha") != proof["head_sha"] or job.get("status") != "completed"):
+            return "UNVERIFIED", None
+        try:
+            completed = _timestamp(job.get("completed_at"))
+        except RegistrationBlocked:
+            return "UNVERIFIED", None
+        if completed < created or updated is not None and completed > updated:
+            return "UNVERIFIED", None
+        seen.add(job["id"])
+        observed.append({key: job[key] for key in ("id", "run_id", "run_attempt", "head_sha", "status", "completed_at")})
+    if any(_timestamp(job["completed_at"]) > live_after for job in observed):
+        return "LIVE", None
+    if total != len(observed):
+        return "UNVERIFIED", None
+    if any(_timestamp(job["completed_at"]) == live_after for job in observed):
+        return "AMBIGUOUS", {"basis": "BOUNDARY_PRECISION", "created_at": created_at,
+                             "updated_at": updated_at, "jobs": observed, "total_count": total}
+    return "HISTORICAL", {"basis": "ALL_JOBS_BEFORE", "created_at": created_at,
+                          "updated_at": updated_at, "jobs": observed, "total_count": total}
+
+
+def _quiet_workflow_completion_observation(identity, event, cursor: dict, observation: dict) -> dict:
+    cutover = {"scope": cursor["scope"], "clear": cursor["clear"], "live_after": cursor["live_after"]}
+    return dict(observation, source_key=identity.key, payload_sha256=event.payload_sha256,
+                cutover=cutover, cutover_sha256=digest(cutover))
+
+
+def _validate_quiet_workflow_completion(evidence: dict, identity, event, *, proof=None,
+                                            code="JOURNAL_INVALID") -> None:
+    if evidence == {}:
+        return  # exact legacy source record and live/incomplete sources
+    _require(type(evidence) is dict and evidence.keys() == {"quiet_completion"}, code)
+    h = evidence["quiet_completion"]
+    _require(type(h) is dict and h.keys() == {"basis", "created_at", "updated_at", "jobs", "total_count", "source_key",
+                                           "payload_sha256", "cutover", "cutover_sha256"}
+             and h["source_key"] == identity.key and h["payload_sha256"] == event.payload_sha256
+             and type(h["cutover"]) is dict and h["cutover"].keys() == {"scope", "clear", "live_after"}
+             and h["cutover_sha256"] == digest(h["cutover"]), code)
+    cutover = h["cutover"]
+    try:
+        _validate_standing_cursor(dict(cutover, page=1, offset=0))
+        created = _timestamp(h["created_at"])
+        updated = None if h["updated_at"] is None else _timestamp(h["updated_at"])
+    except (RegistrationBlocked, RuntimeHold):
+        raise RuntimeHold(code) from None
+    floor = cutover["live_after"]
+    _require(created <= floor and (updated is None or updated >= created)
+             and (proof is None or proof["created_at"] == h["created_at"]), code)
+    jobs = h["jobs"]
+    _require(type(jobs) is list and type(h["total_count"]) is int and h["total_count"] == len(jobs) <= 100, code)
+    if h["basis"] == "EXACT_UPDATED_BEFORE":
+        _require(updated is not None and updated < floor and jobs == [], code)
+        return
+    ambiguous = h["basis"] == "BOUNDARY_PRECISION"
+    _require(h["basis"] in ("ALL_JOBS_BEFORE", "BOUNDARY_PRECISION") and (updated is None or updated >= floor)
+             and type(jobs) is list and 0 < len(jobs) <= 100, code)
+    seen = set()
+    equal = False
+    for job in jobs:
+        _require(type(job) is dict and job.keys() == {"id", "run_id", "run_attempt", "head_sha", "status", "completed_at"}
+                 and _github_id(job["id"]) and job["id"] not in seen
+                 and (job["run_id"], job["run_attempt"], job["head_sha"], job["status"])
+                 == (identity.object_id, identity.attempt, event.source_sha, "completed"), code)
+        try:
+            completed = _timestamp(job["completed_at"])
+        except RegistrationBlocked:
+            raise RuntimeHold(code) from None
+        _require(created <= completed <= floor and (updated is None or completed <= updated), code)
+        equal = equal or completed == floor
+        seen.add(job["id"])
+    _require(equal == ambiguous, code)
+
+
 def _extract_workflow_completed_proof(row: object, repository_id: int) -> dict | None:
     if type(row) is not dict or row.get("status") != "completed":
         return None
@@ -3968,7 +4088,7 @@ def _validate_project_issue_proof(proof: dict) -> None:
 
 def _validate_standing_cursor(value: object) -> None:
     invalid = "STANDING_EF02_CURSOR_INVALID"
-    _require(type(value) is dict and value.keys() - {"clear"} == {"scope", "page", "offset"}
+    _require(type(value) is dict and value.keys() - {"clear", "live_after", "retry_after"} == {"scope", "page", "offset"}
              and _chrome_digest(value["scope"]) and _github_id(value["page"])
              and type(value["offset"]) is int and 0 <= value["offset"] <= _STANDING_EF02_PAGE_SIZE, invalid)
     if "clear" in value:
@@ -3977,6 +4097,11 @@ def _validate_standing_cursor(value: object) -> None:
                  and type(clear["through"]) is int and 0 <= clear["through"] <= 2**63 - 1
                  and _github_id(clear["approval_comment_id"]) and clear["approval_comment_id"] <= 2**53 - 1,
                  invalid)
+    if "live_after" in value:
+        _require("clear" in value and type(value["live_after"]) is int
+                 and 0 < value["live_after"] <= 2**53 - 1, invalid)
+    if "retry_after" in value:
+        _require("live_after" in value and _chrome_digest(value["retry_after"]), invalid)
 
 
 def _read_standing_cursor(db) -> dict:
@@ -4540,9 +4665,9 @@ def _validate_records(data: dict, registration: Registration) -> None:
                              and saved.evidence_type == "GITHUB_AUTHENTICATED"
                              and record["status"] == "PENDING"
                              and record["history"] == ["PENDING"]
-                             and record["code"] == _WORKFLOW_COMPLETED_ACCEPTED
-                             and record["evidence"] == {},
+                             and record["code"] == _WORKFLOW_COMPLETED_ACCEPTED,
                              "JOURNAL_INVALID")
+                    _validate_quiet_workflow_completion(record["evidence"], identity, saved)
                     continue
                 if saved.event_id.startswith("pulse-wait-brain-v1:"):
                     _require(registration.project_only and key in by_event, "JOURNAL_INVALID")
@@ -4847,14 +4972,18 @@ class _SQLiteTransaction:
             db.rollback()
             raise
 
-    def write_standing_cursor(self, cursor: dict, *, clear_approval: int | None = None) -> None:
+    def write_standing_cursor(self, cursor: dict, *, clear_approval: int | None = None,
+                              live_only: bool = False) -> None:
         _validate_standing_cursor(cursor)
+        _require(type(live_only) is bool and (not live_only or clear_approval is not None),
+                 "STANDING_EF02_CURSOR_INVALID")
         self.journal._owner(self.owner)
         db = self.connection
         try:
             db.execute("BEGIN IMMEDIATE")
             saved = _saved_standing_cursor(db)
             marker = saved.get("clear")
+            live_after = saved.get("live_after")
             if clear_approval is not None:
                 _require(_github_id(clear_approval) and clear_approval <= 2**53 - 1,
                          "STANDING_EF02_CURSOR_INVALID")
@@ -4865,10 +4994,16 @@ class _SQLiteTransaction:
                 through = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM decision_demands").fetchone()[0] \
                     if self.decision_tables else 0
                 marker = {"through": through, "approval_comment_id": clear_approval}
+                if live_only:
+                    # Capture the live source floor WITH the journal rowid clear.
+                    # Never advance it on an ordinary tick or repeated approval.
+                    live_after = max(live_after or 0, int(time.time()))
                 cursor = saved or cursor
-            cursor = {key: value for key, value in cursor.items() if key != "clear"}
+            cursor = {key: value for key, value in cursor.items() if key not in ("clear", "live_after")}
             if marker is not None:
                 cursor["clear"] = marker
+            if live_after is not None:
+                cursor["live_after"] = live_after
             _validate_standing_cursor(cursor)
             db.execute(_STANDING_CURSOR_TABLE.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
             db.execute("INSERT INTO standing_ef02_cursor VALUES (1, ?) "
@@ -5238,9 +5373,10 @@ class Journal:
                          == (stored.repository, stored.repository_id, stored.object_id, stored.attempt)
                          and digest(source) == event.payload_sha256
                          and history == ["PENDING"]
-                         and record["code"] == _WORKFLOW_COMPLETED_ACCEPTED
-                         and record["evidence"] == {},
+                         and record["code"] == _WORKFLOW_COMPLETED_ACCEPTED,
                          "EXECUTION_LINEAGE_INVALID")
+                _validate_quiet_workflow_completion(record["evidence"], identity, event,
+                                                        proof=source, code="EXECUTION_LINEAGE_INVALID")
             elif identity.kind == _PULSE_WAIT_BRAIN:
                 event = Event(**raw)
                 _validate_pulse_wait_brain_proof(source)
@@ -10782,6 +10918,14 @@ def _unreserved_project_demands(db, has_wakes: bool, *, through: int | None = No
     excluded = (" AND NOT EXISTS (SELECT 1 FROM project_wakes w WHERE w.decision_id=d.decision_id)"
                 if has_wakes else "")
     args = (through, through)
+    if project_only:
+        # Historical generic obligations stay searchable but must not consume the
+        # bounded live-demand scan or enter a producer's tab/send path.
+        excluded += (" AND NOT COALESCE((CASE WHEN json_valid(d.contract) THEN "
+                     "json_extract(d.contract, '$.obligation') END=? AND "
+                     "CASE WHEN json_valid(d.contract) THEN "
+                     "json_extract(d.contract, '$.classification') END='UNCLASSIFIED'),0)")
+        args += (_WORKFLOW_COMPLETED_OBLIGATION,)
     if has_wakes and project_only:
         # Frozen reservations are quiet, but a successor for the same obligation is still fenced.
         phase = "CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.phase') END"
@@ -11144,7 +11288,7 @@ def _project_workflow_completions_progress(
 
 
 def _admit_project_workflow_completion(txn: _SQLiteTransaction, event: SourceEvent, scope: dict,
-                                       *, record_only: bool = False) -> None:
+                                       *, record_only: bool = False, dormant: bool = False) -> None:
     journal, registration, identity = txn.journal, txn.registration, event.identity
     request = _workflow_completion_request(identity)
     selector = ExecutionAlias("github_run_attempt", (identity.repository, identity.object_id, identity.attempt))
@@ -11158,7 +11302,7 @@ def _admit_project_workflow_completion(txn: _SQLiteTransaction, event: SourceEve
             _WORKFLOW_COMPLETED_OBLIGATION,
             f"{scope_pin}:{identity.key}",
             (coverage,),
-            "RECORD_ONLY" if record_only else "DECISION_NEEDED",
+            "RECORD_ONLY" if record_only else ("UNCLASSIFIED" if dormant else "DECISION_NEEDED"),
         )
         journal._record_decision_demand(db, registration, demand)
 
@@ -11194,7 +11338,11 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
     start = _standing_cursor_for_scope(saved, pin)
     cursor = dict(start)
     try:
-        selected = source.next_workflow_completion(cursor, admitted_runs, live_runs, gate_coverage=gate_coverage)
+        # Pending timestamp custody gets its own one-attempt normal recovery below.
+        # A perpetually incomplete head row must not block independent fresh arrivals.
+        scan_seen = admitted_runs | ({(item.object_id, item.attempt) for item in incomplete_generic}
+                                     if "live_after" in cursor else set())
+        selected = source.next_workflow_completion(cursor, scan_seen, live_runs, gate_coverage=gate_coverage)
         if selected is None and source.project_diagnostic is not None:
             waiting = replace(waiting, code=source.project_diagnostic)
     except (RegistrationBlocked, TriggerBlocked, ProvenanceError, GitHubReadBlocked) as exc:
@@ -11245,7 +11393,16 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                                            "code": _WORKFLOW_COMPLETED_ACCEPTED,
                                            "history": ["PENDING"], "evidence": {}}
                     data["source_identities"][identity.key] = pin_source
-                if txn.stage_execution_source(data, selected, verified):
+                new_source = txn.stage_execution_source(data, selected, verified)
+                observation = source.workflow_completion_observation
+                if observation is not None:
+                    evidence = data["events"][key]["evidence"]
+                    if not evidence:
+                        evidence["quiet_completion"] = _quiet_workflow_completion_observation(
+                            identity, event, cursor, observation)
+                        new_source = True
+                    _validate_quiet_workflow_completion(evidence, identity, event, proof=verified)
+                if new_source:
                     txn.write(data)
                 gate_dependency = source.workflow_completion_gate_dependency
                 gate_covered = (gate_dependency is None or _exact_gha02_gate_coverage(
@@ -11253,9 +11410,17 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                     allow_live=(source.workflow_completion_live_dependency is not None
                         and source.workflow_completion_live_dependency in _live_workflow_completion_demands(
                             txn.connection, registration, scope))))
-                _admit_project_workflow_completion(
-                    txn, selected, scope, record_only=(source.workflow_completion_record_only and gate_covered))
+                record_only = source.workflow_completion_record_only and gate_covered
+                if source.workflow_completion_timing != "UNVERIFIED" or record_only:
+                    _admit_project_workflow_completion(
+                        txn, selected, scope, record_only=record_only,
+                        dormant=source.workflow_completion_timing in ("HISTORICAL", "AMBIGUOUS"))
         if incomplete_generic:
+            if "live_after" in cursor:
+                ordered = sorted(incomplete_generic, key=lambda item: item.key)
+                after = cursor.get("retry_after", "")
+                incomplete_generic = [next((item for item in ordered if item.key > after), ordered[0])]
+                cursor["retry_after"] = incomplete_generic[0].key
             for identity in incomplete_generic:
                 if selected is not None and identity == selected.identity:
                     continue
@@ -11271,8 +11436,51 @@ def _stage_project_workflow_completions(chrome: _SupervisorChrome,
                         and _timestamp(proof["created_at"]) >= _timestamp(scope[_COMPLETION_NOT_BEFORE])):
                     recovered = Event(**record["event"])
                     _require(recovered.key(registration) == event_key, "EXECUTION_LINEAGE_INVALID")
+                    dormant = "quiet_completion" in record["evidence"]
+                    record_only = False
+                    if not dormant and (live_after := cursor.get("live_after")) is not None:
+                        # A source staged before a crash or incomplete timestamp has
+                        # no decision yet. Retry one exact attempt, never a native effect.
+                        url = f"{_API}/repos/{REPOSITORY}/actions/runs/{identity.object_id}/attempts/{identity.attempt}"
+                        try:
+                            token = source.reader.credential()
+                            row = source.reader.read_json(url, token)
+                            exact = _extract_workflow_completed_proof(row, scope["repository_id"])
+                            if not _same_workflow_completion(proof, exact) or exact["created_at"] != proof["created_at"]:
+                                break
+                        except (GitHubReadBlocked, RuntimeHold, RegistrationBlocked, OSError, ValueError, TypeError):
+                            break
+                        timing, observation = _workflow_completion_live_timing(
+                            row, exact, live_after, lambda: source.reader.read_json(url + "/jobs?per_page=100", token))
+                        if timing == "UNVERIFIED":
+                            break  # retain source evidence and retry on another normal tick
+                        dormant = timing in ("HISTORICAL", "AMBIGUOUS")
+                        if dormant:
+                            evidence = data["events"][event_key]["evidence"]
+                            if not evidence:
+                                evidence["quiet_completion"] = _quiet_workflow_completion_observation(
+                                    identity, recovered, cursor, observation)
+                                _validate_quiet_workflow_completion(evidence, identity, recovered, proof=proof)
+                                txn.write(data)
+                        else:
+                            # Recovered live metadata must use the same current ordinary
+                            # no-op/duplicate logic as a fresh exact attempt. Do NOT mutate
+                            # the already-frozen event proof or presentation title.
+                            local_live = (_live_workflow_completion_demands(txn.connection, registration, scope)
+                                          if txn.decision_tables else set())
+                            def local_gate_coverage(checked_proof, ci_title, allow_live):
+                                return _exact_gha02_gate_coverage(txn.connection, registration, scope,
+                                    runtime.project, checked_proof, ci_title, allow_live=allow_live)
+                            current_disposition = source._gha02_completion_disposition(
+                                f"{_API}/repos/{REPOSITORY}", token, deepcopy(exact), row, row, [],
+                                admitted_runs | local_live, _timestamp(scope[_COMPLETION_NOT_BEFORE]), local_live,
+                                gate_coverage=local_gate_coverage)
+                            if current_disposition == "DEFER":
+                                break
+                            record_only = current_disposition == "RECORD_ONLY"
                     _admit_project_workflow_completion(
-                        txn, SourceEvent(identity, recovered.payload_sha256, recovered), scope)
+                        txn, SourceEvent(identity, recovered.payload_sha256, recovered), scope,
+                        record_only=record_only, dormant=dormant)
                     break
         if cursor != saved:
             authority.revalidate_local()
@@ -18832,9 +19040,11 @@ def _clear_project_wake_backlog(config: Path, root: Path, owner: tuple[Path, int
             _require(apply, failure)
             pin = _project_workflow_completion_scope(registration, scope)
             txn.write_standing_cursor(saved or _standing_cursor_for_scope(saved, pin),
-                                      clear_approval=approval_comment_id)
-            marker = _read_standing_cursor(txn.connection).get("clear", {})
-            _require(marker.get("approval_comment_id") == approval_comment_id, failure)
+                                      clear_approval=approval_comment_id, live_only=True)
+            cursor = _read_standing_cursor(txn.connection)
+            marker = cursor.get("clear", {})
+            _require(marker.get("approval_comment_id") == approval_comment_id
+                     and "live_after" in cursor, failure)
         check_journal_identity()
 
 
