@@ -51,10 +51,11 @@ def test_scene_dub_real_direct_imported_preview_and_draft(tmp_path, monkeypatch,
     body["r3"]["evidence_refs"] = []
     body["r3"]["production_spec"]["attributions"] = []
     spec = body["r3"]["production_spec"]
-    spec["scenes"][1]["duration_seconds"] = 2.0
+    spec["scenes"][1]["duration_seconds"] = 2.0 if sku else 2.5
+    label = "Fixture" if sku else "Control"
     spec["scenes"][0]["speech_mode"] = "SPOKEN"
     for i, seg in enumerate(spec["script"]):
-        seg.update(speech_mode="SPOKEN", language="vi", spoken_text=f"Fixture {i+1}")
+        seg.update(speech_mode="SPOKEN", language="vi", spoken_text=f"{label} {i+1}")
     accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
     assert accepted.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
     status, readback, readiness = acceptance.inspect_a04_direct_readiness(owner, key)
@@ -72,12 +73,12 @@ def test_scene_dub_real_direct_imported_preview_and_draft(tmp_path, monkeypatch,
     with wave.open(str(audio), "wb") as stream:
         stream.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
         stream.writeframes(struct.pack("<hh", 1000, -1000) * int(total * 24000))
-    srt = captions(tmp_path / "dub.srt", "1\n00:00:00,500 --> 00:00:02,000\nFixture 1\n\n2\n00:00:05,000 --> 00:00:06,000\nFixture 2\n\n")
+    srt = captions(tmp_path / "dub.srt", f"1\n00:00:00,500 --> 00:00:02,000\n{label} 1\n\n2\n00:00:05,000 --> 00:00:06,000\n{label} 2\n\n")
     render_spec = dict(affiliate=variant=="B", cast={"x":"voice1","y":"voice2"}, cuts=[
         dict(scene_id="s1", source="scene-0.mp4", in_ms=0, duration_ms=4500,
-             lines=[dict(role="x",text="Fixture 1",from_ms=500,to_ms=2000)]),
-        dict(scene_id="s2", source="scene-1.mp4", in_ms=0, duration_ms=2000,
-             lines=[dict(role="y",text="Fixture 2",from_ms=500,to_ms=1500)])])
+             lines=[dict(role="x",text=f"{label} 1",from_ms=500,to_ms=2000)]),
+        dict(scene_id="s2", source="scene-1.mp4", in_ms=0, duration_ms=2000 if sku else 2500,
+             lines=[dict(role="y",text=f"{label} 2",from_ms=500,to_ms=1500)])])
     if sku:
         render_spec["cuts"][-1].update(sku=sku, callback="fixture payoff")
     kwargs = dict(imported_preview=True, scene_assets=assets, allow_motion=True, silence=False,
