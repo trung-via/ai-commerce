@@ -27,6 +27,84 @@ def _norm(value):
     return unicodedata.normalize("NFKC", value).strip().casefold()
 
 
+@dataclass(frozen=True, slots=True)
+class CaptionLane:
+    """One fixed padded title and one moving detail, for optional SceneStudy review.
+
+    Each (time, left, top, right, bottom) knot uses thousandths of shot duration,
+    width and height respectively. All edges move linearly between knots.
+    Contact counts as interference. Supply a conservative envelope including
+    effects. This plan neither measures pixels nor establishes readability.
+    """
+
+    title: str
+    bounds: tuple[int, int, int, int]
+    track: tuple[tuple[int, int, int, int, int], ...]
+
+    def __post_init__(self):
+        require_text(self.title, "caption title")
+
+        def valid(box):
+            return (type(box) is tuple and len(box) == 4 and all(type(x) is int for x in box)
+                    and 0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000)
+
+        _need(valid(self.bounds) and type(self.track) is tuple and len(self.track) >= 2
+              and all(type(k) is tuple and len(k) == 5 and type(k[0]) is int and valid(k[1:])
+                      for k in self.track)
+              and self.track[0][0] == 0 and self.track[-1][0] == 1000
+              and all(a[0] < b[0] for a, b in zip(self.track, self.track[1:])), "invalid caption lane")
+
+    def delivery(self):
+        return (f"Chữ cố định «{self.title}» {self.bounds}. Vật {self.track}. "
+                "Nội suy thẳng từng mép, đơn vị phần nghìn (t, trái, trên, phải, dưới).")
+
+    def clear(self):
+        from fractions import Fraction
+
+        left, top, right, bottom = self.bounds
+
+        def gaps(k):
+            _, x, y, r, b = k
+            return x - right, y - bottom, left - r, top - b
+
+        for a, b in zip(self.track, self.track[1:]):
+            # Intersect the four time intervals where a separating gap is absent.
+            lo, hi = 0, 1
+            for start, end in zip(gaps(a), gaps(b)):
+                if min(start, end) > 0:
+                    break
+                if start > 0:
+                    lo = max(lo, Fraction(start, start - end))
+                elif end > 0:
+                    hi = min(hi, Fraction(-start, end - start))
+            else:
+                if lo <= hi:
+                    return False
+        return True
+
+    def guard(self, critique, *, scene_id, segment_id, action, check_id, criterion):
+        """Bind the independently planned action, delivery and check before building."""
+        for value in (scene_id, segment_id, action, check_id, criterion):
+            require_text(value, "caption reference")
+        _need(callable(critique), "invalid caption critique")
+
+        def review(spec):
+            if type(spec) is not ProductionPackageSpec or not self.clear():
+                return None
+            if not any(s.scene_id == scene_id and s.action == action for s in spec.scenes):
+                return None
+            lines = [s for s in spec.script if s.scene_id == scene_id]
+            if len(lines) != 1 or lines[0].segment_id != segment_id or lines[0].delivery_notes != self.delivery():
+                return None
+            if not any(q.check_id == check_id and q.target == f"scene:{scene_id}" and q.criterion == criterion
+                       and q.claim_authority == "HYPOTHESIS" and q.verification_status == "UNVERIFIED"
+                       for q in spec.qa_expectations):
+                return None
+            return critique(spec)
+
+        return review
+
+
 def _index(value, count):
     _need(type(value) is int and 0 <= value < count, "A03 candidate index invalid")
     return value

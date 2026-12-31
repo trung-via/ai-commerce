@@ -187,6 +187,155 @@ def test_direct_after_witness_before_receipt_readback_resumes(direct, tmp_path, 
     assert [x.status for x in result] == ["SUCCESS"] * 3
     assert len(rows(owner)) == 4 and all(row[1:3] == ("SUCCESS", 1) for row in rows(owner))
 
+@pytest.mark.parametrize("item,label,vertical", [("xe gỗ", "Trạm Cam", False), ("hạt cườm", "Trạm Lam", True)])
+@pytest.mark.parametrize("mode", ["clear", "cross", "touch", "bend", "stale", "action", "criterion", "veto"])
+def test_caption_lane_delivery(direct, tmp_path, item, label, vertical, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, CaptionLane
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    question = f"{item} đang đi qua trạm nào?"
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-18.v1", question=question,
+                              fit_reason="Cần đọc tên trạm khi vật còn di chuyển")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Dừng hình", "Giữ chuyển động")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Mất nhịp"
+    body["r2"]["critique"][1]["text"] = "Có thể che tên trạm"
+    body["r2"]["select"]["rationale"] = "Đặt chữ ở giữa"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tối giản", lighting_direction="Hắt mềm",
+                physics_invariants=["Mặt bàn cố định"], temporal_invariants=["Giữ cùng trục nhìn"],
+                creative_freedoms=["Màu nền"])
+
+    def box(l, t, r, b):
+        return (t, l, b, r) if vertical else (l, t, r, b)
+
+    start, stop = (0, *box(50, 450, 150, 550)), (1000, *box(850, 450, 950, 550))
+    centered = CaptionLane(label, box(350, 400, 650, 600), (start, stop))
+    placed = CaptionLane(label, box(350, 100, 650, 250), (start, stop))
+    intention = f"Đưa {item} đến đầu đường ray"
+    direction = "xuống dưới" if vertical else "sang phải"
+    action = f"Đưa {item} {direction} trong khi tên trạm đứng yên"
+    criterion = f"Đọc được {label} suốt cảnh, kể cả lúc {item} qua giữa"
+    for i, (a, b, c) in enumerate((("Ray trống", intention, "Vật ở đầu ray"),
+                                   ("Vật ở đầu ray", action, "Vật ở cuối ray"))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                lighting="Hắt mềm", visual_style="Tối giản",
+                                camera=dict(framing="Toàn ray", lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ nguyên vị trí đầu ray")
+    plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
+    plan["script"][1]["delivery_notes"] = centered.delivery()
+    plan["qa_expectations"][0].update(criterion=intention, target="scene:s1", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Chữ giữa hình"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    assert not centered.clear()
+    # Plan and action independent of the candidate action and check below.
+    if mode == "cross":
+        placed = replace(placed, bounds=box(350, 410, 650, 610))
+    if mode in ("touch", "bend"):
+        y = 250 if mode == "touch" else 140
+        placed = replace(placed, track=(start, (500, *box(450, y, 550, y + 100)), stop))
+    notes = {"s1": intention, "s2": criterion}
+    guarded = placed.guard(lambda spec: None if mode == "veto" else notes,
+                           scene_id="s2", segment_id="seg2", action=action, check_id="lane2", criterion=criterion)
+    cue = placed.delivery() if mode != "stale" else replace(centered, title="Trạm cũ").delivery()
+    plan["script"][1]["delivery_notes"] = cue
+    plan["scenes"][1]["camera"]["framing"] = "Toàn ray và khoảng trống bên cạnh"
+    if mode == "action":
+        plan["scenes"][1]["action"] = "Di chuyển cả chữ theo vật"
+    plan["qa_expectations"].append(dict(check_id="lane2", target="scene:s2",
+        criterion="Chỉ kiểm khung cuối" if mode == "criterion" else criterion,
+        verification_method="Xem cả đường đi và vùng chữ ở kích thước phát",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=guarded)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode == "clear" else None
+    assert review(old) is None and review(current) == expected
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert review(loaded) == expected
+    timeline = lane.bridge._timeline(loaded, 24)
+    assert timeline[0]["duration_frames"] == timeline[1]["start_frame"] == 48
+    assert timeline[1]["script_segments"][0]["delivery_notes"] == cue
+    if expected:
+        # Same timing and script with a foreign visual must not inherit this review.
+        other = replace(first, state_s1="Vật đã bị thay")
+        swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
+        assert lane.bridge._timeline(swapped, 24) == timeline
+        assert review(swapped) is None
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        if scene == first:
+            assert note == intention and lines[0].delivery_notes == "Im lặng. " + intention
+            return {"path": str(folder / "unused.png")}
+        assert seen == ["s1", "s2"] and scene == second and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
+def test_caption_lane_against_small_grid():
+    from itertools import combinations, product
+    from ai_commerce.creative.brain_aggregate import CaptionLane, CreativeValidationError
+
+    # Single instant of corner contact at t=1/3. The same swept envelope
+    # intersects in the second case, but the moving box itself always clears.
+    diagonal = ((0, 0, 200, 100, 300), (1000, 600, 800, 700, 900))
+    assert not CaptionLane("M", (300, 100, 500, 400), diagonal).clear()
+    assert CaptionLane("M", (300, 100, 500, 399), diagonal).clear()
+    later = ((0, 0, 200, 100, 300), (999, 0, 200, 100, 300), diagonal[-1])
+    assert not CaptionLane("M", (300, 100, 500, 400), later).clear()
+
+    spans = list(combinations(range(4), 2))
+    boxes = [(l, t, r, b) for (l, r), (t, b) in product(spans, repeat=2)]
+    # All first contacts on this grid have denominators 1, 2 or 3.
+    for a, b in product(boxes, repeat=2):
+        path = ((0, *a), (1000, *b))
+        samples = [tuple(x * (6 - k) + y * k for x, y in zip(a, b)) for k in range(7)]
+        for box in boxes:
+            l, t, r, bottom = (6 * x for x in box)
+            contact = any(x <= r and y <= bottom and u >= l and v >= t for x, y, u, v in samples)
+            assert CaptionLane("M", box, path).clear() != contact
+    for invalid in ((), ((False, *a), (1000, *b)), ((0, *a), (999, *b)),
+                    ((0, *a), (0, *a), (1000, *b)), ((0, *a), (1000, 0, 0, 1001, 10))):
+        with pytest.raises(CreativeValidationError):
+            CaptionLane("M", box, invalid)
+
+
 @pytest.mark.parametrize("after_effect", [False, True])
 def test_direct_interrupted_process_reservation_expires_unknown(direct, tmp_path, monkeypatch, after_effect):
     import time
