@@ -45,6 +45,201 @@ def rows(owner):
         return db.execute("SELECT key,state,attempts,witness,dispatched FROM outbox ORDER BY rowid").fetchall()
 
 
+@pytest.mark.parametrize("question,item,support", [
+    ("Thẻ và tấm lót có đi cùng nhau so với mép bàn?", "thẻ", "tấm lót"),
+    ("Cuộn chỉ và khay có đi cùng nhau so với mép bàn?", "cuộn chỉ", "khay"),
+])
+@pytest.mark.parametrize("mode", ["clear", "hidden_edge", "hidden_dot", "pan", "slide", "broken",
+                                  "different", "spoiled", "unknown_prediction", "another_cause",
+                                  "drift", "no_spacing"])
+def test_context_reveal_delivery(direct, tmp_path, question, item, support, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, context_readings, with_context_reveal
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-17.v1", question=question,
+                              fit_reason="Cận vật không phân biệt được chuyển động của máy, vật và nền đỡ")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Nêu đáp án", "Theo vật qua hai cỡ cảnh")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["critique"][0]["text"] = "Thiếu chứng cứ"
+    body["r2"]["critique"][1]["text"] = "Có thể nhầm do máy lia"
+    body["r2"]["select"]["rationale"] = "Cắt sang gương mặt"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tối giản", lighting_direction="Hắt mềm",
+                physics_invariants=["Mặt bàn cố định"], temporal_invariants=["Giữ cùng trục nhìn"],
+                creative_freedoms=["Màu nền"])
+    intention = f"Theo {item} có vạch đỏ sang trái"
+    for i, (a, b, c) in enumerate(((f"{item} bên phải", intention, f"{item} ở giữa"),
+                                   ("Cận người xem", "Nhìn xuống", "Gật đầu"))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                lighting="Hắt mềm", visual_style="Tối giản",
+                                camera=dict(framing=(f"Cận {item}", "Cận mặt")[i], lens="50mm", movement="Tĩnh"))
+    if mode == "spoiled":
+        plan["scenes"][0]["camera"]["framing"] = "Thấy mép bàn cố định và chấm cùng đi với vạch"
+    plan["transitions"][0].update(kind="cut", notes="Cắt theo hướng nhìn")
+    plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
+    plan["script"][1]["delivery_notes"] = "Im lặng. Gật đầu"
+    plan["qa_expectations"][0].update(criterion=intention, target="scene:s1", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Cắt sang gương mặt"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    # Moves left in frame: red stripe on item, table edge, dot on support.
+    # Last question: constant horizontal separation of stripe and dot?
+    predictions = {"together": (True, False, True, True), "pan": (True, True, True, True),
+                   "slide": (True, False, False, False), "still": (False, False, False, True),
+                   "drift": (True, False, True, False)}
+    detail = [True, None, None, None]
+    wide = [True, False, True, True]
+    change = {
+        "clear": "Mép bàn đứng yên, chấm và vạch đi trái cách nhau một ô",
+        "hidden_edge": "Cắt mất mép bàn",
+        "hidden_dot": "Tay che chấm",
+        "drift": "Cùng hướng nhưng khoảng cách tăng",
+        "no_spacing": "Chỉ biết cùng hướng, chưa đo khoảng cách",
+        "pan": "Mép bàn cũng chạy sang trái",
+        "slide": "Chấm đứng yên",
+        "broken": "Vạch dừng trong khi chấm đi",
+        "different": "Khuất vạch đỏ",
+        "spoiled": "Cả ba dấu đã rõ từ đầu",
+        "unknown_prediction": "Chưa biết chấm có đi cùng vạch",
+        "another_cause": "Trong phản chiếu, hai dấu cùng dịch nhưng vật thật đứng yên",
+    }[mode]
+    if mode == "hidden_edge":
+        wide[1] = None
+    elif mode == "hidden_dot":
+        wide[2:] = [None, None]
+    elif mode == "pan":
+        wide[1] = True
+    elif mode == "slide":
+        wide[2:] = [False, False]
+    elif mode == "broken":
+        wide[0] = False
+    elif mode == "different":
+        wide[0] = wide[3] = None
+    elif mode == "drift":
+        wide[3] = False
+    elif mode == "no_spacing":
+        wide[3] = None
+    elif mode == "spoiled":
+        detail = wide.copy()
+    elif mode == "unknown_prediction":
+        predictions["together"] = (True, False, True, None)
+    elif mode == "another_cause":
+        predictions["reflection"] = predictions["together"]
+    action = f"Giữ {item} và {support} trong hình. " + change
+    cue = "Im lặng. " + action
+    criterion = f"Vạch trên {item} và chấm trên {support} cách nhau một ô khi sang trái so với mép bàn cố định"
+    plan["scenes"][1].update(state_s0=f"{item} ở giữa", action=action, state_s1=f"{item} sang bên trái",
+                             camera=dict(framing="Toàn mặt bàn", lens="35mm", movement="Tĩnh"))
+    plan["transitions"][0]["notes"] = "Giữ hướng trái qua điểm cắt và dấu nhận dạng"
+    plan["script"][1]["delivery_notes"] = cue
+    plan["qa_expectations"].append(dict(check_id="context2", target="scene:s2", criterion=criterion,
+        verification_method="So hai mốc với vạch, kiểm đúng vật qua điểm cắt",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": intention, "s2": criterion}
+
+    def critique(spec):
+        if spec.script[1].delivery_notes != cue or spec.scenes[1].action != action:
+            return None
+        return notes
+
+    card = dict(detail_id="s1", wide_id="s2", check_id="context2", detail=detail, wide=wide,
+                predictions=predictions, intended="together")
+    guarded = with_context_reveal(critique, **card)
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=guarded)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode == "clear" else None
+    assert review(old) is None and review(current) == expected and critique(current) == notes
+    if mode == "clear":
+        before, after = context_readings(predictions, detail, wide)
+        assert before == ("together", "pan", "slide", "drift") and after == ("together",)
+        for change_id in (dict(check_id="qa1"), dict(detail_id="missing"), dict(wide_id="missing")):
+            assert with_context_reveal(critique, **dict(card, **change_id))(current) is None
+        assert with_context_reveal(lambda spec: None, **card)(current) is None
+        from itertools import product
+
+        for observed in product((False, None, True), repeat=4):
+            verdict = with_context_reveal(critique, **dict(card, wide=observed))(current)
+            assert verdict == (notes if observed == (True, False, True, True) else None)
+        wide[1] = None
+        assert with_context_reveal(critique, **card)(current) is None and review(current) == notes
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert review(loaded) == expected
+    timeline = lane.bridge._timeline(loaded, 24)
+    assert timeline[0]["duration_frames"] == timeline[1]["start_frame"] == 48
+    assert timeline[1]["script_segments"][0]["delivery_notes"] == cue
+    if mode == "clear":
+        # Same timing and script with a foreign visual must not inherit this review.
+        other = replace(first, state_s1="Vật đã bị thay")
+        swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
+        assert lane.bridge._timeline(swapped, 24) == timeline
+        assert review(swapped) is None
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        if scene == first:
+            assert note == intention and lines[0].delivery_notes == "Im lặng. " + intention
+            return {"path": str(folder / "unused.png")}
+        assert seen == ["s1", "s2"] and scene == second and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
+def test_context_readings_unknowns():
+    from itertools import product
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, context_readings
+
+    options = list(product((None, True, False), repeat=2))
+    concrete = list(product((True, False), repeat=2))
+
+    def completions(row):
+        return {v for v in concrete if all(x is None or x == y for x, y in zip(row, v))}
+
+    for a, b, detail, wide in product(options, repeat=4):
+        predictions = {"a": a, "b": b}
+        before, after = context_readings(predictions, detail, wide)
+        allowed = completions(detail)
+        assert before == tuple(k for k, v in predictions.items() if allowed & completions(v))
+        assert after == tuple(k for k, v in predictions.items() if allowed & completions(v) & completions(wide))
+    for invalid in ([], [True], [False, 0], [None, "no"]):
+        with pytest.raises(CreativeValidationError):
+            context_readings(predictions, detail, invalid)
+
+
 def test_direct_three_edges_forward_exact_receipts_and_no_replay(direct, tmp_path, monkeypatch):
     owner, key, assets, grants = prepare(direct, tmp_path, motion=True)
     initial = rows(owner)
