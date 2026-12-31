@@ -6,6 +6,11 @@ infer recognition, humor, audience response, rights, or production authority.
 from fractions import Fraction
 import hashlib
 import random
+import re
+import subprocess
+from pathlib import Path
+
+from .scene_dub import frame_at
 
 
 def frame_span(in_ms, duration_ms, fps=24):
@@ -84,3 +89,93 @@ def retrieve_lessons(records, reaction, situation):
     """Simple deterministic retrieval of existing editorial lessons by evidence tags."""
     return sorted((item for item in records if item.get("reaction") == reaction and situation in item.get("situations", [])),
                   key=lambda item: item["lesson_id"])
+
+# FFmpeg emits its exact time base and selected-frame PTS as integers. The
+# human-readable pts_time may be rounded; do not use it as the scene clock.
+def parse_scene_cut_log(log):
+    """Read candidates from showinfo after setpts=PTS-STARTPTS.
+
+    PTS is relative to the first decoded frame. Candidate index is the index
+    among selected frames, not the source frame index. ``in_ms`` is the nearest
+    integer millisecond for the editor; ``plan_frame`` uses the existing 24 fps
+    plan clock. Keep exact rational time alongside those rounded suggestions.
+    """
+    timebase = None
+    rows = []
+    for line in log.splitlines():
+        if "showinfo" not in line:
+            continue
+        m = re.search(r"config in time_base:\s*(\d+)/(\d+)", line)
+        if m:
+            den = int(m[2])
+            if den == 0 or int(m[1]) == 0:
+                raise ValueError("missing exact scene time base")
+            tb = Fraction(int(m[1]), den)
+            if timebase is not None and tb != timebase:
+                raise ValueError("scene time base changed")
+            timebase = tb
+            continue
+        if not re.search(r"\bn:\s*\d+\s+pts:", line):
+            continue
+        m = re.search(r"\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:", line)
+        if m is None or timebase is None:
+            raise ValueError("selected frame has no exact PTS")
+        index, pts = map(int, m.groups())
+        if pts < 0:
+            raise ValueError("negative relative scene PTS")
+        exact = pts * timebase
+        ms = exact * 1000
+        rounded_ms = (ms + Fraction(1, 2)) // 1
+        rows.append({"candidate_index": index, "relative_pts": pts,
+                     "time_base": str(timebase), "relative_seconds": str(exact),
+                     "in_ms": rounded_ms, "plan_frame": frame_at(rounded_ms),
+                     "status": "SUGGESTION_ONLY"})
+    if timebase is None:
+        raise ValueError("missing scene time base")
+    return rows
+
+
+def suggest_scene_cuts(source, threshold=0.10):
+    """Detect visual discontinuity candidates from an explicitly provided local file.
+
+    No acquisition, no approval/ingest gate, no generated media. Scene change
+    threshold is a sensitivity setting, not a QA score; gradual transitions
+    can be missed and lighting or moving objects can yield false candidates.
+    The existing frame-aligned ``frame_span`` observation helper remains limited
+    to exact frame-aligned cuts; this detector only proposes rounded editor times.
+    """
+    if type(threshold) not in (int, float) or not 0 < threshold < 1:
+        raise ValueError("scene sensitivity must be between zero and one")
+    path = Path(source).resolve()
+    if not path.is_file():
+        raise FileNotFoundError("local media could not be read")
+    filtergraph = f"setpts=PTS-STARTPTS,select='gt(scene,{threshold:.12g})',showinfo"
+    result = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "info",
+                             "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm",
+                             "-i", str(path), "-map", "0:v:0", "-vf", filtergraph,
+                             "-an", "-sn", "-f", "null", "-"],
+                            check=True, capture_output=True, text=True, timeout=120)
+    return {"threshold": threshold, "candidates": parse_scene_cut_log(result.stderr),
+            "status": "SUGGESTION_ONLY", "time_origin": "FIRST_DECODED_FRAME"}
+
+
+# Example-only evidence-backed lesson. Callers can retrieve it explicitly;
+# it is not automatically applied to a brief or treated as a new gate.
+SD04_LATE_REVEAL_LESSON = {
+    "lesson_id": "SD04-T06-late-reveal-v1",
+    "reaction": "surprise",
+    "situations": ["search", "small_object"],
+    "observation": "A module already appeared during a 13s draft lead. The 10s imported preview kept the case closed for 168 frames, then showed the module on its dock in the last 72 frames.",
+    "before": "Tìm đồ mà gọi cần cẩu à?",
+    "after": "Mở kho lâu thế?",
+    "payoff": "Dạ, có bãi đáp riêng!",
+    "condition": "Use only if actual lead frames conceal the selected item and final image supports the payoff. Do not invent a product feature or actual commercial SKU.",
+    "counterexample": "A title or product visible in the lead is not a late reveal; a noncommercial ending may be preferable.",
+    "evidence": {
+        "issue": "https://github.com/trung-via/ai-commerce/issues/2817",
+        "draft_sha256": "d44983f52fce89b91efd651507d56239580053f0cf2d926987fa0d5ed3241962",
+        "accepted_a03_package_sha256": "6d6a3ea71c2c5a3aa92270042df379abcc943f62e4932f74cb097b6b37c6c87b",
+        "actual_preview_sha256": "c7673812d19984d05a4091ffa900813848dee48d61cb19d2b5edb981c7f756f4",
+        "scope": "RETROSPECTIVE_EDITORIAL_EXAMPLE_ONLY",
+    },
+}
