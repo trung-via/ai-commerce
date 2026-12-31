@@ -19,6 +19,73 @@ def _need(condition, message):
         raise CreativeValidationError(message)
 
 
+@dataclass(frozen=True, slots=True)
+class StopComparison:
+    """Optional direction for two uninterrupted actions already under way.
+
+    Bounds are inclusive possibilities for the first stationary frame on
+    the shot's own planning grid. No interpolation across a cut or restart.
+    Neither a detector nor a claim that the delivered media follows the plan.
+    """
+
+    first: str
+    last: str
+    first_stop: tuple[int, int]
+    last_stop: tuple[int, int]
+    fps: int
+    frames: int
+
+    def guarantees(self, minimum):
+        """Minimum frames together, last alone, then both stationary."""
+        if any(type(v) is not tuple or len(v) != size or any(type(n) is not int for n in v)
+               for v, size in ((self.first_stop, 2), (self.last_stop, 2), (minimum, 3))):
+            return False
+        if (type(self.fps) is not int or self.fps <= 0 or type(self.frames) is not int
+                or min(minimum) <= 0 or not all(type(s) is str and s.strip() for s in (self.first, self.last))
+                or _norm(self.first) == _norm(self.last)):
+            return False
+        a, b = self.first_stop
+        c, d = self.last_stop
+        together, alone, still = minimum
+        return together <= a <= b and b + alone <= c <= d <= self.frames - still
+
+    def direction(self):
+        a, b = self.first_stop
+        c, d = self.last_stop
+        return (f"Giữ cả hai trong hình từ f0, {self.fps} fps. Khung đầu đứng yên của "
+                f"{self.first} từ f{a} đến f{b}, của {self.last} từ f{c} đến f{d}. "
+                f"Không chạy lại đến hết f{self.frames - 1}.")
+
+    def criterion(self, minimum):
+        together, alone, still = minimum
+        return (f"Đếm khung cùng chạy, chỉ {self.last} chạy và cả hai đứng yên, "
+                f"tối thiểu {together}/{alone}/{still} ở {self.fps} fps")
+
+    def guard(self, critique, *, minimum, shot, check, output_fps):
+        """Bind the calculation to the actual shot, silent line and review instruction."""
+        from fractions import Fraction
+
+        def review(spec):
+            if (not self.guarantees(minimum) or type(output_fps) is not int or output_fps != self.fps
+                    or Fraction(str(shot.duration_seconds)) * self.fps != self.frames):
+                return None
+            if shot not in spec.scenes or check not in spec.qa_expectations:
+                return None
+            lines = [s for s in spec.script if s.scene_id == shot.scene_id]
+            if (len(lines) != 1 or lines[0].speech_mode != "SILENCE"
+                    or lines[0].delivery_notes != "Im lặng. " + self.direction()
+                    or check.target != f"scene:{shot.scene_id}" or check.claim_authority != "HYPOTHESIS"
+                    or check.criterion != self.criterion(minimum)
+                    or check.verification_status != "UNVERIFIED" or check.verification_method != self.direction()):
+                return None
+            notes = critique(spec)
+            if type(notes) is dict and notes.get(shot.scene_id) == check.criterion:
+                return notes
+            return None
+
+        return review
+
+
 def _hash(value):
     return sha256_bytes(canonical_bytes(value))
 
