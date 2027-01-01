@@ -295,6 +295,56 @@ class SceneStudy:
 
         return critique
 
+    @staticmethod
+    def before_caption(study_review, *, scene_id, caption, minimum_seconds, variants=()):
+        """Opt in to a silent visual hold followed by a separate title shot.
+
+        Reject literal spoilers in upstream scene and delivery instructions.
+        A director must still check paraphrases, external assets and rendered
+        frames. The specified hold is a plan, never a measured viewing result.
+        """
+        from fractions import Fraction
+
+        def normalize(value):
+            return " ".join(_norm(value).split())
+
+        _need(callable(study_review), "missing study review")
+        require_text(scene_id, "hold scene")
+        require_text(caption, "caption")
+        _need(type(minimum_seconds) in (int, float) and 0 < minimum_seconds < float("inf"),
+              "invalid minimum hold")
+        _need(type(variants) in (list, tuple), "invalid caption variants")
+        label = normalize(caption)
+        blocked = (label,) + tuple(normalize(require_text(v, "caption variant")) for v in variants)
+
+        def review(spec):
+            if type(spec) is not ProductionPackageSpec or len(spec.scenes) < 3:
+                return None
+            hold, title = spec.scenes[-2:]
+            if (hold.scene_id != scene_id or spec.audio.mode != "SILENCE"
+                    or Fraction(str(hold.duration_seconds)) < Fraction(str(minimum_seconds))
+                    or spec.scenes[-3].state_s1 != hold.state_s0 or title.state_s0 != hold.state_s1
+                    or label not in normalize(title.action)):
+                return None
+            if any(t.kind != "cut" for t in spec.transitions[-2:]):
+                return None
+            notes = study_review(spec)
+            if (type(notes) is not dict or type(notes.get(title.scene_id)) is not str
+                    or normalize(notes[title.scene_id]) != label
+                    or not any(s.scene_id == title.scene_id and normalize(s.delivery_notes or "") == label
+                               for s in spec.script)):
+                return None
+            lines = [s.delivery_notes or "" for s in spec.script if s.scene_id != title.scene_id]
+            lines.extend(notes.get(s.scene_id) for s in spec.scenes[:-1])
+            for scene in spec.scenes[:-1]:
+                lines.extend((scene.state_s0, scene.action, scene.state_s1, scene.lighting,
+                              scene.visual_style, scene.camera.movement, scene.camera.framing, scene.camera.lens))
+            if any(type(line) is not str or any(key in normalize(line) for key in blocked) for line in lines):
+                return None
+            return notes
+
+        return review
+
     def paired_ending(self, record, *, baseline, candidate, alternative, scene_id, intended_result, contrast_result, critique):
         """Opt-in two-shot silent comparison. Persist only the candidate.
 

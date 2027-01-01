@@ -816,6 +816,129 @@ def test_paired_ending(direct, tmp_path, tool, gesture, actual, foil, mode):
                                         critique=review, build_scene=observe)
 
 
+@pytest.mark.parametrize("setup,result,caption", [
+    ("Thợ may mở áo khoác cạnh bàn", "Mảnh vá trùng sọc áo, đường rách đã khép", "Vá áo giữ sọc"),
+    ("Nhân viên rạp bật dãy đèn sát sàn", "Vệt sáng dẫn tới cửa bên thay vì sân khấu", "Lối ra bên hông"),
+])
+@pytest.mark.parametrize("mode", ["clean", "early", "note", "opening", "short", "blend", "other", "missing",
+                                  "abbreviated", "drift", "title_note"])
+def test_before_caption(direct, tmp_path, setup, result, caption, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from ai_commerce.production_orchestration import direct_local_lifecycle as lane
+    from test_a03_upgrade_v11 import production_spec_payload
+    from test_direct_local_lifecycle import q2_fixture
+
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    question = "Trước khi chữ hiện lên, hình đã cho thấy điều gì?"
+    study = SceneStudy.select(task, lesson="AC5-25.v1", question=question,
+                              fit_reason="Cần thử riêng khả năng đọc kết quả qua hình")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Đọc kết quả", "Quan sát kết quả")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Lời có thể tiết lộ đáp án"
+    body["r2"]["critique"][1]["text"] = "Cần khoảng trống trước chữ"
+    body["r2"]["select"]["rationale"] = "Chữ xuất hiện cùng kết quả"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tả thực", lighting_direction="Sáng xiên",
+                physics_invariants=["Giữ vị trí vật"], temporal_invariants=["Giữ trục"], creative_freedoms=["Màu nền"])
+    first, hold = plan["scenes"]
+    first.update(duration_seconds=2, state_s0=setup, action="Mở khung theo bàn tay", state_s1=result,
+                 visual_style="Tả thực", lighting="Sáng xiên", camera=dict(framing="Cận", lens="50mm", movement="Lùi"))
+    hold.update(duration_seconds=0.75, state_s0=result, action="Tay rời mép, hiện chữ " + caption, state_s1=result + ", tay đã rời",
+                visual_style="Tả thực", lighting="Sáng xiên", camera=dict(framing="Vừa", lens="50mm", movement="Tĩnh"))
+    title = dict(hold, scene_id="s3", order=3, duration_seconds=1.25, state_s0=hold["state_s1"],
+                 action="Hiện chữ " + caption, state_s1=result + " có chữ")
+    plan["scenes"].append(title)
+    plan["transitions"][0].update(kind="cut", notes="Nối vị trí")
+    plan["transitions"].append(dict(from_scene_id="s2", to_scene_id="s3", kind="cut", notes="Giữ trục"))
+    for target in plan["media_targets"]:
+        target["scene_refs"] = ["s1", "s2", "s3"]
+    plan["script"][0]["delivery_notes"] = setup
+    plan["script"][1]["delivery_notes"] = "Đặt chữ ngay"
+    plan["script"].append(dict(plan["script"][1], scene_id="s3", segment_id="seg3", delivery_notes=caption))
+    plan["qa_expectations"][0].update(criterion=setup, verification_method="Xem khung mở", claim_authority="HYPOTHESIS")
+    body["r3"].update(production_spec=plan, hypotheses=["Chữ giúp hiểu kết quả"])
+    baseline = wire(body)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    hold["action"] = "Giữ kết quả rõ khi tay rời mép khung, không chữ"
+    plan["script"][1]["delivery_notes"] = "Im lặng, giữ hình không chữ"
+    check = "Đọc được bằng hình trước chữ — " + result
+    plan["qa_expectations"].append(dict(check_id="hold", target="scene:s2", criterion=check,
+        verification_method="Dừng ngay trước s3", claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": setup, "s2": check, "s3": caption}
+    short = "Vá giữ sọc" if caption == "Vá áo giữ sọc" else "Cửa hông"
+    leak = "  ".join(caption.upper().split())
+    if mode == "early":
+        plan["script"][1]["delivery_notes"] += " " + leak
+    elif mode == "note":
+        notes["s2"] += " " + leak
+    elif mode == "opening":
+        first["action"] += " " + leak
+    elif mode == "short":
+        hold["duration_seconds"] = 0.5
+    elif mode == "blend":
+        plan["transitions"][1]["kind"] = "dissolve"
+    elif mode == "other":
+        title["state_s0"] = "Đổi sang vật khác"
+    elif mode == "missing":
+        title["action"] = "Giữ nền trống"
+    elif mode == "abbreviated":
+        notes["s2"] += " " + short
+    elif mode == "drift":
+        plan["script"][2]["delivery_notes"] = short
+    elif mode == "title_note":
+        notes["s3"] = short
+
+    raw = wire(body)
+    spec = ProductionPackageSpec.from_dict(plan)
+    plain = study.preflight(task, baseline=baseline, candidate=raw, scene_id="s2", critique=lambda _: notes)
+    assert plain(spec) == notes
+    if mode == "abbreviated":
+        assert study.before_caption(plain, scene_id="s2", caption=caption, minimum_seconds=0.75)(spec) == notes
+    review = study.before_caption(plain, scene_id="s2", caption=caption, minimum_seconds=0.75, variants=(short,))
+    assert review(spec) == (notes if mode == "clean" else None)
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert loaded == spec
+    report = q2_fixture(owner, key, loaded, setup, mode="EDITORIAL_REVEAL")
+    report["scene_notes"] = notes
+    critic = study.with_q2(review, report=report, objective_mode="EDITORIAL_REVEAL", scene_id="s2")
+
+    class TitleReached(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        seen.append(scene.scene_id)
+        assert note == notes[scene.scene_id] and lines == (spec.script[scene.order - 1],)
+        if scene.scene_id == "s3":
+            assert seen == ["s1", "s2", "s3"] and lines[0].delivery_notes == caption
+            assert [s["start_frame"] for s in lane.bridge._timeline(loaded, 24)] == [0, 48, 66]
+            raise TitleReached
+        return {"path": str(folder / "unused.png")}
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    with pytest.raises(TitleReached if mode == "clean" else OrchestrationError,
+                       match=None if mode == "clean" else "DIRECT_SCRIPT_REVISE"):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=critic, build_scene=observe)
+    if mode != "clean":
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+
+
 def test_direct_native_origin_is_not_convertible(direct):
     from ai_commerce.opportunity.bridge.cli import run_automation
     owner, key, _, scope, req = direct
