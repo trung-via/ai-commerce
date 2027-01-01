@@ -1,5 +1,6 @@
 """Pure creative-owner validation for one A03 aggregate, not transport proof."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from fractions import Fraction
 import unicodedata
 
 from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
@@ -270,11 +271,13 @@ class SceneStudy:
     def rationale(self):
         return f"[{self.lesson}] {self.question} — {self.reason}"
 
-    def preflight(self, record, *, baseline, candidate, scene_id, critique):
+    def preflight(self, record, *, baseline, candidate, scene_id, critique, timing_fps=None):
         """Compare uncommitted alternatives. Never persist or alter the one original answer.
 
         Return a critique(spec) callback bound to the exact proposed spec. The caller
         must still obtain normal owner acceptance, A04 readback and editorial critique.
+        Supply timing_fps only to compare whole-frame reallocations of a fixed runtime
+        with the same scene directions and a revised delivery note for the target.
         """
         _need(self.binding == _hash(record), "study task changed")
         inputs = direct_a03_inputs(record)
@@ -315,7 +318,28 @@ class SceneStudy:
 
         visual, script = direction(before)
         revised, delivery = direction(after)
-        _need(visual != revised and script != delivery and delivery, "study scene or script unchanged")
+        changed = visual != revised
+        if timing_fps is not None:
+            # Opt-in matched timing study. Keep the actual production directions fixed.
+            _need(type(timing_fps) is int and timing_fps > 0, "invalid study fps")
+            durations = tuple(scene.duration_seconds for scene in before.scenes)
+            restored = replace(after, scenes=tuple(
+                replace(scene, duration_seconds=d) for scene, d in zip(after.scenes, durations)
+            ), script=before.script, qa_expectations=before.qa_expectations)
+            _need(old["r2"]["develop"] == new["r2"]["develop"] and restored == before
+                  and len(before.script) == len(after.script)
+                  and all(a == (replace(b, delivery_notes=a.delivery_notes)
+                                if a.scene_id == scene_id else b)
+                          for a, b in zip(before.script, after.script)), "study direction drift")
+
+            def frames(spec):
+                counts = [Fraction(str(s.duration_seconds)) * timing_fps for s in spec.scenes]
+                _need(all(n.denominator == 1 for n in counts), "fractional study frame")
+                return sum(counts)
+
+            _need(frames(before) == frames(after), "study length changed")
+            changed = shot(before)[0].duration_seconds != shot(after)[0].duration_seconds
+        _need(changed and script != delivery and delivery, "study scene or script unchanged")
         previous = {words(q.criterion) for q in before.qa_expectations}
         _need(any(q.target == f"scene:{scene_id}" and q.claim_authority == "HYPOTHESIS"
                   and words(q.criterion) not in previous for q in after.qa_expectations),
@@ -336,7 +360,6 @@ def direct_scene_at_frame(*, original, readiness, manifest, video_sha256, frame_
     E01 manifest and the digest measured on the reviewed video. This checks
     correspondence only. It never authenticates a bundle, decodes, grades or writes.
     """
-    from fractions import Fraction
 
     require_digest(video_sha256)
     _need(type(frame_index) is int and frame_index >= 0, "invalid review frame")
