@@ -253,6 +253,38 @@ def test_direct_interrupted_process_reservation_expires_unknown(direct, tmp_path
     assert [r.status for r in run(owner, key, assets, grants)] == ["SUCCESS", "UNKNOWN"]
     assert calls == [1] and rows(owner)[-1][1:3] == ("UNKNOWN", 1)
 
+def test_direct_late_original_witness_after_expired_reader(direct, tmp_path, monkeypatch):
+    """A slow original local render may finish after a reader sees UNKNOWN.
+
+    Do not replay the effect; the incumbent original verified witness closes it.
+    The temporary motion fixture is independent of any failed real media work.
+    """
+    import time
+    owner, key, assets, grants = prepare(direct, tmp_path, motion=True)
+    actual = lane.bridge.run_package
+    calls = []
+    def slow_original(*args, **kwargs):
+        calls.append(1)
+        now = time.time()
+        with monkeypatch.context() as expired:
+            expired.setattr(time, "time", lambda: now + 301)
+            observed = run(owner, key, assets, grants)
+            assert [r.status for r in observed] == ["SUCCESS", "UNKNOWN"]
+            assert rows(owner)[-1][1:4] == ("UNKNOWN", 1, None)
+            assert calls == [1]
+        return actual(*args, **kwargs)
+    monkeypatch.setattr(lane.bridge, "run_package", slow_original)
+    completed = run(owner, key, assets, grants)
+    assert [r.status for r in completed] == ["SUCCESS"] * 3
+    assert completed[1].receiver_receipt["schema_version"] == "E01PackageManifest.v2"
+    before = rows(owner)
+    assert len(before) == 4 and all(r[1:3] == ("SUCCESS", 1) for r in before)
+    assert calls == [1]
+    again = run(owner, key, assets, grants)
+    assert [r.event for r in again] == [r.event for r in completed]
+    assert calls == [1] and rows(owner) == before
+
+
 def test_direct_owner_manifest_registers_new_source_test_and_existing_consumer():
     from ai_commerce.engineering.impact_v21 import validate_component_onboarding_manifest
     from ai_commerce.engineering.minimum_test import TestGroup, approved_groups
