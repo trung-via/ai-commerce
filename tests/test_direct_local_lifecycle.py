@@ -253,6 +253,144 @@ def test_direct_interrupted_process_reservation_expires_unknown(direct, tmp_path
     assert [r.status for r in run(owner, key, assets, grants)] == ["SUCCESS", "UNKNOWN"]
     assert calls == [1] and rows(owner)[-1][1:3] == ("UNKNOWN", 1)
 
+def test_visit_evidence():
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, overshoot_return, target_visits
+
+    track = dict(start=70, stop=77, tolerance=2, direction=1, offsets=[-8, -2, 3, 4, 2, 0, -1])
+    assert target_visits(**track) == (("before", 70, 71), ("within", 71, 72),
+                                     ("past", 72, 74), ("within", 74, 77))
+    args = dict(track, minimum_past=2, minimum_end=3)
+    assert overshoot_return(**args) == ((72, 74), (74, 77))
+    assert overshoot_return(**dict(args, direction=-1, offsets=[-v for v in track["offsets"]])) == ((72, 74), (74, 77))
+    assert overshoot_return(**args, maximum_end_span=3) == ((72, 74), (74, 77))
+    assert overshoot_return(**args, maximum_end_span=2) is None
+    for change in (dict(minimum_past=3), dict(minimum_end=4), dict(direction=-1),
+                   dict(offsets=[-4, 4, 0, 4, 0, 0, 0]), dict(offsets=[-4, 3, 4, -3, 0, 0, 0]),
+                   dict(offsets=[-4, 3, 4, None, 0, 0, 0]), dict(offsets=[-4, 0, 0, 0, 5, 5, 5])):
+        assert overshoot_return(**dict(args, **change)) is None
+    for change in (dict(maximum_end_span=False), dict(maximum_end_span=-1),
+                   dict(minimum_end=True), dict(minimum_past=0), dict(tolerance=-1),
+                   dict(direction=0), dict(start=-1), dict(stop=76), dict(offsets=[False] * 7)):
+        with pytest.raises(CreativeValidationError):
+            overshoot_return(**dict(args, **change))
+
+
+@pytest.mark.parametrize("axis,sign,question,initial,direct_move,move,result,reaction,end", [
+    ("x", 1, "Sao khách phải chờ lấy bánh?", "Đĩa bánh ở trái vạch nhận",
+     "Tay đẩy đĩa tới vạch", "Tay đẩy đĩa quá vạch rồi kéo nhẹ về khi khách chụp hụt",
+     "Tâm đĩa ngang vạch", "Khách đợi rồi mới nhón bánh", "Đĩa trống trên vạch"),
+    ("y", -1, "Sao người mẫu phải ngửa mặt?", "Đạo cụ ria mép dưới dấu ngang môi",
+     "Tay nâng ria tới dấu", "Tay nâng ria lên ngang mắt rồi hạ về dấu, người mẫu ngửa mặt đuổi theo",
+     "Ria ngang dấu", "Người mẫu chỉnh mặt khớp ria rồi tạo dáng", "Người mẫu đứng yên sau ria"),
+])
+@pytest.mark.parametrize("fault", ["none", "straight", "hidden", "late", "drift"])
+def test_overshoot_delivery(direct, tmp_path, fault, axis, sign, question, initial,
+                            direct_move, move, result, reaction, end):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, overshoot_return
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-11.v1", question=question,
+                              fit_reason="Cần thấy một lần quá đà rồi sửa trước phản ứng cuối")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Chỉ thấy cận vật", "Theo tay tới dấu")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["critique"][0]["text"] = "Dễ mất phản ứng"
+    body["r2"]["critique"][1]["text"] = "Cần nhìn rõ mốc"
+    body["r2"]["select"]["rationale"] = "Theo tay tới đích"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Hài hình thể", lighting_direction="Hắt mềm",
+                physics_invariants=["Tay dẫn vật"], temporal_invariants=["Giữ vật tại dấu trước phản ứng cuối"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((initial, direct_move, result), (result, reaction, end))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                 lighting="Hắt mềm", visual_style="Hài hình thể",
+                                 camera=dict(framing=("Cận tay và dấu", "Trung cảnh")[i], lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ vị trí vật")
+    for line in plan["script"]:
+        line["delivery_notes"] = "Im lặng, theo vật"
+    plan["qa_expectations"][0].update(criterion="Thấy tay", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Theo hướng tay"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["action"] = move
+    plan["scenes"][0]["camera"]["framing"] = "Thấy tay, vật, mốc và phản ứng"
+    # Local shot card in native pixels. No motion or media generated.
+    back = 41 if fault == "late" else 40
+    peak = 0 if fault == "straight" else 24 * sign
+    points = [(0, -96 * sign), (20, 0), (26, peak), (32, peak), (back, 0), (47, 0)]
+    if fault == "drift":
+        points[5:5] = [(42, 2 * sign), (44, -2 * sign)]
+    hidden = 27 if fault == "hidden" else None
+    cue = f"Im lặng. {axis} vật trừ mốc, px theo khung, nội suy thẳng {points}."
+    if hidden is not None:
+        cue += f" Che ở f{hidden}."
+    plan["script"][0]["delivery_notes"] = cue
+    criterion = "Thấy vật đi quá mốc rồi trở về, đứng yên tới lúc cắt"
+    plan["qa_expectations"].append(dict(check_id="return1", target="scene:s1", criterion=criterion,
+        verification_method="24 fps, [0,48), ±2 px, past >= 6 frames, last 8 within band and fixed",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": criterion, "s2": "Kiểm vị trí vật sau cắt"}
+
+    def critique(spec):
+        first, second = spec.scenes
+        if (first.state_s1 != second.state_s0 or first.duration_seconds * 24 != 48
+                or spec.script[0].delivery_notes != cue):
+            return None
+        offsets = []
+        for (a, x), (b, y) in zip(points, points[1:]):
+            offsets.extend(round(x + (y - x) * (i - a) / (b - a)) for i in range(a, b))
+        offsets.append(points[-1][1])
+        if hidden is not None:
+            offsets[hidden] = None
+        witness = overshoot_return(start=0, stop=48, offsets=offsets, tolerance=2, direction=sign,
+                                   minimum_past=6, minimum_end=8, maximum_end_span=0)
+        return notes if witness else None
+
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1", critique=critique)
+    assert critique(old) is None and review(old) is None
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if fault == "none" else None
+    assert review(current) == expected
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == expected
+
+    class InputObserved(Exception):
+        pass
+
+    def observe(scene, lines, note, folder):
+        assert scene == first and note == criterion and lines[0].delivery_notes == cue
+        assert lines == tuple(s for s in current.script if s.scene_id == "s1")
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if fault != "none":
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
 def test_direct_owner_manifest_registers_new_source_test_and_existing_consumer():
     from ai_commerce.engineering.impact_v21 import validate_component_onboarding_manifest
     from ai_commerce.engineering.minimum_test import TestGroup, approved_groups
