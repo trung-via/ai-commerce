@@ -647,9 +647,90 @@ def _motion_clip(path, *, fps=2, frames=6):
     return path
 
 
+def test_motion_package_timeout_budget_exact_and_bounded(tmp_path):
+    from ai_commerce.e2e import a03_package_bridge as bridge
+    from ai_commerce.operations import ArtifactRegistry, LocalMediaRunner
+    from ai_commerce.media import MediaRequest
+    from ai_commerce.render import Canvas, FFmpegRenderer, RenderItem, RenderPlan, SourceMediaRef
+
+    # Metadata-only budget cases use an actual registered tiny fixture asset.
+    # The long declared lengths are not rendered or asserted as source timing.
+    registry = ArtifactRegistry(tmp_path / "budget")
+    media = LocalMediaRunner(registry)
+    clip = _motion_clip(tmp_path / "budget.mp4")
+    movie = media.import_file(MediaRequest(source_path=clip, mime_type="video/mp4"))
+    source = SourceMediaRef.from_manifest(movie, manifest_ref=media.manifest_ref(movie.job_id))
+    still_path = tmp_path / "budget.png"
+    still_path.write_bytes(png(17))
+    still = media.import_file(MediaRequest(source_path=still_path, mime_type="image/png"))
+    image = SourceMediaRef.from_manifest(still, manifest_ref=media.manifest_ref(still.job_id))
+    canvas = Canvas(1080, 1920, 24)
+    for frames, expected in ((120, 60), (121, 61), (882, 251), (4320, 1110),
+                             (14280, 3600), (10**30, 3600)):
+        plan = RenderPlan(canvas, (RenderItem(source, 0, frames),), contract_version=2)
+        assert bridge._package_render_timeout(plan) == expected
+        assert bridge._package_renderer(registry, plan).timeout == expected
+        restored = RenderPlan.from_dict(plan.to_dict())
+        assert bridge._package_renderer(registry, restored).timeout == expected
+    # Same frame/pixel workload, not an fps/duration float approximation.
+    half_area = RenderPlan(Canvas(540, 1920, 60), (RenderItem(source, 0, 882),), contract_version=2)
+    assert bridge._package_render_timeout(half_area) == 141
+    long_still = RenderPlan(canvas, (RenderItem(image, 0, 10**6),))
+    assert bridge._package_renderer(registry, long_still).timeout == 60
+    assert FFmpegRenderer(registry, timeout_seconds=1).timeout == 1
+    with pytest.raises(ValueError, match="validated RenderPlan"):
+        bridge._package_render_timeout(None)
+    with pytest.raises(ValueError, match="Unsupported renderer plan version"):
+        RenderPlan(canvas, (RenderItem(source, 0, 882),), contract_version=3)
+    with pytest.raises(ValueError, match="explicit RenderPlan v2"):
+        RenderPlan(canvas, (RenderItem(source, 0, 882),))
+
+
+def test_motion_package_timeout_is_terminal_and_no_delivery(tmp_path, monkeypatch):
+    import subprocess
+    from ai_commerce.e2e import a03_package_bridge as bridge
+    package, receipt, _ = make_owner(tmp_path)
+    assets = stills(tmp_path)
+    clip = _motion_clip(tmp_path / "timeout-motion.mp4")
+    assets["s1"] = {"path": str(clip), "asset_origin": "LOCAL_IMPORTED_PREVIEW"}
+    # Exercise the actual ToolRunner TimeoutExpired -> immutable FAILED mapping
+    # on a synthetic fixture; only the ENCODE child is replaced, no live replay.
+    monkeypatch.setattr(bridge, "_package_render_timeout", lambda plan: 251)
+    original_run = subprocess.run
+    calls = []
+    def timed_encode(argv, *args, **kwargs):
+        if "-filter_complex" in argv:
+            calls.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return original_run(argv, *args, **kwargs)
+    monkeypatch.setattr(subprocess, "run", timed_encode)
+    out = tmp_path / "timed-out"
+    with pytest.raises(E01Error, match="PACKAGE_RENDER_FAILED"):
+        run_package(package, assets, out, owner_receipt=receipt, width=64, height=96,
+                    fps=2, silence=False, allow_motion=True)
+    assert calls == [251]
+    jobs = list((out / "custody" / "render-jobs").glob("*/manifest.json"))
+    assert len(jobs) == 1
+    record = json.loads(jobs[0].read_bytes())
+    assert record["state"] == "FAILED" and record["output"] is None
+    assert record["error"]["code"] == "RENDER_TIMEOUT" and record["error"]["stage"] == "ENCODE"
+    diag = json.loads((out / "custody" / record["diagnostics"]["ref"]).read_bytes())
+    assert [(c["stage"], c["timeout_seconds"], c["timed_out"]) for c in diag["commands"] if c["stage"] == "ENCODE"] == [
+        ("ENCODE", 251, True)]
+    assert not (out / "video.mp4").exists()
+
+
 @pytest.mark.parametrize("local_voice", [False, True])
-def test_real_mixed_motion_package_and_a08(tmp_path, local_voice):
+def test_real_mixed_motion_package_and_a08(tmp_path, local_voice, monkeypatch):
     from ai_commerce.distribution.a03_assisted import export_a03_package, inspect_a03_package
+    from ai_commerce.e2e import a03_package_bridge as bridge
+    actual_budget = bridge._package_render_timeout
+    budgets = []
+    def observed_budget(plan):
+        budget = actual_budget(plan)
+        budgets.append((plan.digest, budget))
+        return budget
+    monkeypatch.setattr(bridge, "_package_render_timeout", observed_budget)
     package, receipt, _ = make_owner(tmp_path)
     assets = stills(tmp_path)
     clip = _motion_clip(tmp_path / "motion.mp4")
@@ -687,6 +768,7 @@ def test_real_mixed_motion_package_and_a08(tmp_path, local_voice):
     assert result["assets"][0]["sha256"] == sha256_bytes(clip.read_bytes())
     assert all(a["media_kind"] == "image" for a in result["assets"][1:])
     assert verify_package(out) == result
+    assert len(budgets) >= 3 and len(set(budgets)) == 1 and budgets[0][1] == 60
     export = tmp_path / "bundle"
     bundle = export_a03_package(out, export, channel="tiktok")
     assert bundle == inspect_a03_package(export, source=out)

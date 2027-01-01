@@ -728,6 +728,32 @@ def _request(raw, pkg, spec, mode, canvas, silence, timeline, source_assets,
     return value
 
 
+def _package_render_timeout(plan: RenderPlan) -> int:
+    """Bound each E01 motion tool invocation by decoded frame/pixel workload.
+
+    Six wall-clock seconds per 24 full-HD frames plus 30s setup headroom
+    is a conservative resource allowance, not a throughput guarantee. Keep
+    the existing 60s floor and ToolRunner's 3600s hard limit. V1 is unchanged.
+    """
+    if not isinstance(plan, RenderPlan):
+        raise ValueError("Expected a validated RenderPlan")
+    if plan.contract_version == 1:
+        return 60
+    # Integer ceil preserves exact frame geometry and avoids float overflow.
+    numerator = 6 * plan.duration_frames * plan.canvas.width * plan.canvas.height
+    denominator = 24 * 1080 * 1920
+    workload = (numerator + denominator - 1) // denominator
+    return max(60, min(3600, 30 + workload))
+
+
+def _package_renderer(registry, plan: RenderPlan) -> FFmpegRenderer:
+    # Both execution and readback use the same deterministic per-tool budget.
+    # Do not alter standalone callers' explicit timeout contract.
+    if plan.contract_version == 1:
+        return FFmpegRenderer(registry)
+    return FFmpegRenderer(registry, timeout_seconds=_package_render_timeout(plan))
+
+
 def _render_evidence(renderer, job_id, plan):
     record = renderer.load(job_id).to_dict()  # actual full ffprobe and decode
     _require(record["state"] == "SUCCEEDED" and record["output"] is not None
@@ -892,7 +918,7 @@ def run_package(package_path, scene_assets, output, *, package_sha256=None, owne
     comp = store.save(comp)
     comp_ref = store.revision_ref(comp.composition_id, comp.revision)
     plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref, allow_motion=motion)
-    renderer = FFmpegRenderer(registry)
+    renderer = _package_renderer(registry, plan)
     rendered = renderer.render(plan).to_dict()
     _require(rendered["state"] == "SUCCEEDED", "PACKAGE_RENDER_FAILED")
     render = _render_evidence(renderer, rendered["job_id"], plan)
@@ -1007,7 +1033,7 @@ def verify_package(output, *, direct_owner=None):
     _require(comp.to_dict() == expected.to_dict(), "PACKAGE_COMPOSITION_MISMATCH")
     comp_ref = store.revision_ref(comp.composition_id, comp.revision)
     plan = composition_to_render_plan(comp, silence=silence, composition_ref=comp_ref, allow_motion=motion)
-    renderer = FFmpegRenderer(registry)
+    renderer = _package_renderer(registry, plan)
     render = _render_evidence(renderer, manifest["render"]["job_id"], plan)
     mux = None
     if _needs_mux(audio_binding):
