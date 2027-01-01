@@ -600,6 +600,171 @@ def test_pin_original_before_write_never_accepts_second_answer(direct, tmp_path,
     assert m.inspect_a04_direct_readiness(owner, key)[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
 
 
+@pytest.mark.parametrize("tool,gesture,actual,foil", [
+    ("nhíp", "Khép hai đầu nhíp", "hạt mè trên bánh nhỏ", "viên đá trên nhẫn"),
+    ("cọ", "Xoay cổ tay một vòng", "lông mày trên củ khoai", "nét mực trên tranh"),
+])
+@pytest.mark.parametrize("mode", ["clear", "title", "qa", "method", "key", "reason", "setup", "hint", "light",
+                                  "cut", "clock", "framing", "entry",
+                                  "result", "paraphrase", "same_meaning", "same_action", "same_cue", "veto", "stale", "note"])
+def test_paired_ending(direct, tmp_path, tool, gesture, actual, foil, mode):
+    from copy import deepcopy
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from ai_commerce.production_orchestration import direct_local_lifecycle as lane
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    question = f"Động tác với {tool} ban đầu thực ra để làm gì?"
+    study = SceneStudy.select(task, lesson="AC5-23.v1", question=question,
+                              fit_reason="Đích của một động tác tỉ mỉ có thể đổi cách hiểu")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Đọc tên vật", "Tự nhận ra qua cử chỉ")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Lộ kết quả qua lời"
+    body["r2"]["critique"][1]["text"] = "Cần giữ tay trong hình"
+    body["r2"]["select"]["rationale"] = "Cho xem vật đã hoàn thành"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Đời thường", lighting_direction="Sáng mềm",
+                physics_invariants=["Giữ tay phải"], temporal_invariants=["Giữ trục"], creative_freedoms=["Màu áo"])
+    intention = gesture + ", giấu đích dưới mép dưới"
+    start = f"Tay phải giữ {tool} sát mép dưới, đầu dụng cụ khuất"
+    action = f"Hạ máy theo {tool}, thấy đầu dụng cụ chạm rồi rời để lộ {actual}"
+    criterion = f"Đọc được liên hệ giữa {tool} và {actual} trong s2"
+    cue = f"Im lặng. Giữ tiếp xúc rồi rút {tool}, giữ rõ {actual}"
+    for i, (x, y, z) in enumerate(((f"Tay nâng {tool}", intention, start),
+                                   (start, "Rút tay trước khi hạ máy", actual))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=x, action=y, state_s1=z,
+                                lighting="Sáng mềm", visual_style="Đời thường",
+                                camera=dict(framing="Cận tay", lens="50mm", movement="Tĩnh" if not i else "Chúc xuống"))
+    plan["transitions"][0].update(kind="cut", notes="Khớp cổ tay")
+    plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
+    plan["script"][1]["delivery_notes"] = "Im lặng. Chỉ giữ kết quả"
+    plan["qa_expectations"][0].update(criterion=intention, target="scene:s1", verification_method="Dừng ở s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Kết quả tự giải thích"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    plan["scenes"][1]["action"] = action
+    plan["script"][1]["delivery_notes"] = cue
+    plan["qa_expectations"].append(dict(check_id="link", target="scene:s2", criterion=criterion,
+        verification_method="Xem đầu dụng cụ, tiếp xúc và đích", claim_authority="HYPOTHESIS",
+        verification_status="UNVERIFIED"))
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    other = deepcopy(body)
+    alt = other["r3"]["production_spec"]
+    alt["scenes"][1].update(action=action.replace(actual, foil), state_s1=foil)
+    alt["script"][1]["delivery_notes"] = cue.replace(actual, foil)
+    alt["qa_expectations"][-1]["criterion"] = criterion.replace(actual, foil)
+    if mode == "setup":
+        plan["scenes"][0]["action"] = "Chỉ vào vật"
+    elif mode == "hint":
+        alt["script"][0]["delivery_notes"] = foil
+    elif mode == "light":
+        alt["scenes"][0]["lighting"] = "Ánh sáng khác"
+    elif mode == "cut":
+        plan["transitions"][0]["notes"] = "Đổi trục"
+    elif mode == "clock":
+        alt["scenes"][0]["duration_seconds"] = 3
+    elif mode == "framing":
+        alt["scenes"][1]["camera"]["framing"] = "Toàn cảnh"
+    elif mode == "entry":
+        plan["scenes"][1]["state_s0"] = "Tay ở mép trên"
+    elif mode == "result":
+        plan["scenes"][1]["state_s1"] = "Đổi cả đích"
+    elif mode == "paraphrase":
+        alt["scenes"][1]["state_s1"] = actual.upper().replace(" ", "  ")
+    elif mode == "same_meaning":
+        alt["scenes"][1].update(state_s1="một " + actual, action=action + " thôi")
+        alt["script"][1]["delivery_notes"] = cue + " thêm chút"
+        alt["qa_expectations"][-1]["criterion"] = criterion + " thật rõ"
+    elif mode == "same_action":
+        alt["scenes"][1]["action"] = action
+    elif mode == "same_cue":
+        alt["script"][1]["delivery_notes"] = cue
+    elif mode == "stale":
+        alt["qa_expectations"][0]["criterion"] = "Đổi mục tiêu cũ"
+
+    elif mode == "qa":
+        alt["qa_expectations"][-1]["criterion"] = criterion
+    elif mode == "method":
+        alt["qa_expectations"][-1]["verification_method"] = "Xem phản ứng"
+    elif mode == "title":
+        for d in (body, other):
+            d["r2"]["develop"]["edits"]["title"] = actual
+    elif mode == "key":
+        alt["qa_expectations"][-1]["check_id"] = "another"
+    elif mode == "reason":
+        other["r3"]["hypotheses"].append(foil)
+    notes = {"s1": intention, "s2": criterion}
+    calls = []
+
+    def critique(spec, contrast):
+        calls.append(contrast.scenes[1].state_s1)
+        if mode == "veto":
+            return None
+        return dict(notes, s2="Chỉ đọc chữ") if mode == "note" else notes
+
+    review = study.paired_ending(task, baseline=baseline, candidate=wire(body), alternative=wire(other),
+                                 scene_id="s2", intended_result=actual, contrast_result=foil, critique=critique)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode == "clear" else None
+    assert review(old) is None and review(ProductionPackageSpec.from_dict(alt)) is None
+    assert review(current) == expected
+    assert calls == ([foil] if mode in {"clear", "veto", "note"} else [])
+    output_fps = 24
+    first, second = current.scenes
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert loaded.qa_expectations[-1].verification_method == plan["qa_expectations"][-1]["verification_method"]
+    assert review(loaded) == expected
+    timeline = lane.bridge._timeline(loaded, output_fps)
+    assert timeline[0]["duration_frames"] == timeline[1]["start_frame"] == 2 * output_fps
+    assert timeline[1]["script_segments"][0]["delivery_notes"] == plan["script"][1]["delivery_notes"]
+    if expected:
+        # Same timing and script with a foreign visual must not inherit this review.
+        other = replace(first, state_s1="Vật đã bị thay")
+        swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
+        assert lane.bridge._timeline(swapped, output_fps) == timeline
+        assert review(swapped) is None
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        if scene == first:
+            assert note == intention and lines[0].delivery_notes == "Im lặng. " + intention
+            return {"path": str(folder / "unused.png")}
+        assert seen == ["s1", "s2"] and scene == second and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=output_fps,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=output_fps,
+                                        critique=review, build_scene=observe)
+
+
 def test_direct_native_origin_is_not_convertible(direct):
     from ai_commerce.opportunity.bridge.cli import run_automation
     owner, key, _, scope, req = direct

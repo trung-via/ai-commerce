@@ -266,6 +266,70 @@ class SceneStudy:
         return cls(_hash(record), require_text(lesson, "versioned lesson"),
                    require_text(question, "viewer question"), require_text(fit_reason, "brief fit"))
 
+    def paired_ending(self, record, *, baseline, candidate, alternative, scene_id, intended_result, contrast_result, critique):
+        """Opt-in two-shot silent comparison. Persist only the candidate.
+
+        B retains A's result. A second ending tests the same setup with a
+        different result. The editor judges plausibility and any visual leaks.
+        """
+        _need(callable(critique), "paired ending requires editorial review")
+        require_text(intended_result, "intended result")
+        require_text(contrast_result, "contrast result")
+        self.preflight(record, baseline=baseline, candidate=alternative, scene_id=scene_id, critique=critique)
+
+        def norm(text):
+            return " ".join(_norm(text or "").split())
+
+        def controls(raw, extra):
+            # Work on a fresh decoded copy of each validated wire. Only
+            # the select rationale, hypotheses, ending and its new QA may vary.
+            body = read_json(raw.decode("utf-8"))
+            body["r2"]["select"].pop("rationale")
+            hypotheses = body["r3"].pop("hypotheses")
+            plan = body["r3"]["production_spec"]
+            spec = ProductionPackageSpec.from_dict(plan)
+            if (len(spec.scenes) != 2 or spec.scenes[-1].scene_id != scene_id
+                    or spec.scenes[0].state_s1 != spec.scenes[1].state_s0
+                    or spec.audio.mode != "SILENCE" or any(s.sound_cue for s in spec.scenes)
+                    or tuple(s.scene_id for s in spec.script) != tuple(s.scene_id for s in spec.scenes)
+                    or any(s.speech_mode != "SILENCE" for s in spec.script)):
+                return None
+            last = plan["scenes"][-1]
+            last.pop("action")
+            last.pop("state_s1")
+            plan["script"][-1].pop("delivery_notes", None)
+            if extra:
+                check = plan["qa_expectations"].pop()
+                if (check["target"] != f"scene:{scene_id}" or check["claim_authority"] != "HYPOTHESIS"
+                        or check["verification_status"] != "UNVERIFIED"):
+                    return None
+            return body, hypotheses, spec
+
+        def compare(spec):
+            if not base or not selected or not foil or base[0] != selected[0] or selected[:2] != foil[:2]:
+                return None
+            old, other = base[2], foil[2]
+            if (spec.scenes[-1].state_s1 != intended_result or other.scenes[-1].state_s1 != contrast_result
+                    or old.scenes[-1].state_s1 != spec.scenes[-1].state_s1
+                    or norm(spec.scenes[-1].state_s1) == norm(other.scenes[-1].state_s1)):
+                return None
+            check, contrast = spec.qa_expectations[-1], other.qa_expectations[-1]
+            if (check.check_id != contrast.check_id or check.verification_method != contrast.verification_method
+                    or norm(check.criterion) == norm(contrast.criterion)):
+                return None
+            trio = old, spec, other
+            cues = {norm(p.script[-1].delivery_notes) for p in trio}
+            if len({norm(p.scenes[-1].action) for p in trio}) != 3 or "" in cues or len(cues) != 3:
+                return None
+            notes = critique(spec, other)
+            return notes if type(notes) is dict and notes.get(scene_id) == check.criterion else None
+
+        review = self.preflight(record, baseline=baseline, candidate=candidate, scene_id=scene_id, critique=compare)
+        base = controls(baseline, False)
+        selected = controls(candidate, True)
+        foil = controls(alternative, True)
+        return review
+
     @property
     def rationale(self):
         return f"[{self.lesson}] {self.question} — {self.reason}"
