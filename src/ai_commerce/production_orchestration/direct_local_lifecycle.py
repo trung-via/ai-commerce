@@ -6,6 +6,7 @@ No PULSE conversion, provider, replay of an unresolved invocation, or release.
 from __future__ import annotations
 
 from dataclasses import replace
+from decimal import Decimal
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -360,6 +361,83 @@ def _complete(owner, handoff, output_contract):
     return owner.dispatch_local(key)
 
 
+# Local, authored Q2 preflight report, not a verified aesthetic or media receipt.
+# The existing critique callback is the only pre-builder decision boundary.
+Q2_PREFLIGHT_SCHEMA = "Q2CreativePreflight.v1"
+Q2_CRITERIA = (
+    "source_product_truth", "hook_and_script", "objective_action_or_information_payoff",
+    "shot_progression_and_artistry", "feasible_assets_timeline_audio",
+)
+Q2_OBJECTIVE_MODES = ("ACTION_LED", "EDITORIAL_REVEAL", "STATIC_INTENTIONAL")
+
+
+def _q2_text(value):
+    return type(value) is str and bool(value.strip())
+
+
+def _q2_scene_refs(value, scene_ids):
+    return type(value) is list and bool(value) and all(type(ref) is str for ref in value) \
+        and len(value) == len(set(value)) and set(value) <= scene_ids
+
+
+def _q2_directing_notes(review, *, spec, package, package_sha256):
+    """Require a bound Brain-authored critique, not a machine judgment of prose.
+
+    A reported score is an internal preflight opinion. Exact hashes, criterion
+    coverage, objective mode and major findings prevent stale/missing reports
+    and numeric averaging over a declared material defect. They cannot certify
+    whether a subjective rationale is true, or whether media will be good.
+    """
+    code = "DIRECT_SCRIPT_REVISE"
+    scene_ids = {s.scene_id for s in spec.scenes}
+    fields = {"schema_version", "spec_sha256", "package_sha256", "product_advisory_sha256",
+              "objective_mode", "objective_reason", "criteria", "unresolved_issues", "scene_notes"}
+    require(type(review) is dict and set(review) == fields, code)
+    # Detach once, then validate and consume the same exact JSON projection.
+    # Never let subsequent mutation of the caller's report change scene notes.
+    try:
+        review = json.loads(canonical_bytes(review))
+    except ValueError:
+        require(False, code)
+    require(set(review) == fields, code)
+    require(review["schema_version"] == Q2_PREFLIGHT_SCHEMA
+            and review["spec_sha256"] == digest(spec.to_dict())
+            and review["package_sha256"] == package_sha256
+            and review["product_advisory_sha256"] == (
+                digest(package["product_advisory"]) if "product_advisory" in package else None), code)
+    require(type(review["objective_mode"]) is str and review["objective_mode"] in Q2_OBJECTIVE_MODES
+            and _q2_text(review["objective_reason"]), code)
+    criteria = review["criteria"]
+    require(type(criteria) is dict and set(criteria) == set(Q2_CRITERIA), code)
+    total = Decimal(0)
+    for name in Q2_CRITERIA:
+        finding = criteria[name]
+        require(type(finding) is dict and set(finding) == {
+            "score", "status", "reason", "evidence", "scene_refs"}, code)
+        score = finding["score"]
+        # Reject bool, NaN, infinity and zero; don't let a zero hide behind
+        # four maximum scores, or round 7.99 up to the owner's threshold.
+        require(type(score) in (int, float) and 0 < score <= 2
+                and finding["status"] == "MET"
+                and _q2_text(finding["reason"])
+                and type(finding["evidence"]) is list and bool(finding["evidence"])
+                and all(_q2_text(item) for item in finding["evidence"])
+                and _q2_scene_refs(finding["scene_refs"], scene_ids), code)
+        total += Decimal(str(score))
+    require(total >= Decimal(8), code)
+    issues = review["unresolved_issues"]
+    require(type(issues) is list, code)
+    for issue in issues:
+        require(type(issue) is dict and set(issue) == {"severity", "reason", "scene_refs"}
+                and issue["severity"] in ("P2", "P3") and _q2_text(issue["reason"])
+                and _q2_scene_refs(issue["scene_refs"], scene_ids), code)
+    notes = review["scene_notes"]
+    require(type(notes) is dict and set(notes) == scene_ids
+            and all(_q2_text(v) for v in notes.values()), code)
+    # No new journal or change to the immutable R2/R3 wire.
+    return notes
+
+
 def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_assets=None,
                                critique=None, build_scene=None, imported_preview=False,
                                width=1080, height=1920, fps=24, silence=True, allow_motion=False,
@@ -420,10 +498,11 @@ def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_asset
                 require((pre_audio is None or _pin(audio_wav, audio_origin) == pre_audio)
                         and (pre_subtitles is None or _pin(subtitles_srt, subtitle_origin) == pre_subtitles),
                         "DIRECT_MEDIA_INPUT_CHANGED")
-            notes = critique(spec)
-            require(type(notes) is dict and set(notes) == {s.scene_id for s in spec.scenes}
-                    and all(type(v) is str and v.strip() for v in notes.values()),
-                    "DIRECT_SCRIPT_REVISE")
+            # The author must challenge/revise the draft before acceptance.
+            # Here bind that exact Q2 opinion before any fresh scene is built.
+            require(bytes_digest(raw) == result.package_sha256, "DIRECT_PACKAGE_MISMATCH")
+            notes = _q2_directing_notes(critique(spec), spec=spec, package=package,
+                                        package_sha256=result.package_sha256)
             work = local_path(root / "scenes")
             require(not work.exists(), "DIRECT_SCENES_RECONCILE")
             work.mkdir(parents=True, exist_ok=False)

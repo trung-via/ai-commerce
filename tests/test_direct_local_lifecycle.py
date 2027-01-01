@@ -14,10 +14,22 @@ from test_a06_e01 import png
 from test_a06_a03_package_bridge import _motion_clip
 
 
-def prepare(direct, tmp_path, *, motion=False):
+def prepare(direct, tmp_path, *, motion=False, static=False):
     owner, key, store, _, _ = direct
     task = acceptance.register_a03_direct_task(owner, key)
-    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, _body(task)))
+    body = _body(task)
+    if static:
+        # An intentionally static fictional editorial treatment is a valid
+        # creative choice; this fixture does not represent physical efficacy.
+        body["r2"]["select"]["rationale"] = "Intentional still composition and readable contrast"
+        plan = body["r3"]["production_spec"]
+        plan["narrative_intention"] = "Intentional still editorial composition, no performed action"
+        for scene in plan["scenes"]:
+            scene.update(state_s0="Uncaptioned still composition",
+                         action="Show the still with an editorial caption",
+                         state_s1="Still composition with a readable caption")
+            scene["camera"]["movement"] = "static tripod"
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
     assert accepted.status == "R2_R3_DIRECT_OUTPUT_VERIFIED"
     package = json.loads(store._path("brain-production-packages", accepted.package_sha256).read_bytes())
     assets = {}
@@ -38,6 +50,34 @@ def run(owner, key, assets, grants):
     return lane.run_direct_local_lifecycle(owner, key, grants=grants, scene_assets=assets,
                                           width=64, height=96, fps=2, silence=True,
                                           allow_motion=any(Path(v['path']).suffix == '.mp4' for v in assets.values()))
+
+
+def q2_fixture(owner, key, spec, note, *, mode="ACTION_LED"):
+    # Synthetic critic opinion to exercise the actual callback contract, not
+    # an artistic grade for these fixtures or an authenticated external review.
+    _, pkg, accepted, _ = lane._source(owner, key)
+    package = json.loads(pkg.read_bytes())
+    scenes = [scene.scene_id for scene in spec.scenes]
+    reasons = {
+        "source_product_truth": "Fixture scope: no real product or customer claim.",
+        "hook_and_script": "The opening fixture identifies the editorial question.",
+        "objective_action_or_information_payoff": "Compare the declared entry and visible result.",
+        "shot_progression_and_artistry": "The two authored scene compositions have separate roles.",
+        "feasible_assets_timeline_audio": "The fixture builder and media clock support both scenes.",
+    }
+    return {
+        "schema_version": lane.Q2_PREFLIGHT_SCHEMA,
+        "spec_sha256": digest(spec.to_dict()),
+        "package_sha256": accepted.package_sha256,
+        "product_advisory_sha256": digest(package["product_advisory"]) if "product_advisory" in package else None,
+        "objective_mode": mode,
+        "objective_reason": "Fixture: evaluate the selected declared objective, not an external model.",
+        "criteria": {criterion: {"score": 1.6, "status": "MET", "reason": reasons[criterion],
+            "evidence": ["Synthetic test: " + reasons[criterion]], "scene_refs": scenes}
+            for criterion in lane.Q2_CRITERIA},
+        "unresolved_issues": [],
+        "scene_notes": {scene: note for scene in scenes},
+    }
 
 
 def rows(owner):
@@ -316,6 +356,18 @@ def test_owner_product_advisory_editorial_forward_and_portable_rejection(tmp_pat
     stored.write_bytes(other.to_bytes())
     assert acceptance.inspect_a04_direct_readiness(owner, key)[0] == "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED"
     stored.write_bytes(raw)
+    initial = rows(owner)
+    for foreign_pin in (None, "0"*64, advisory["pack_sha256"]):
+        def wrong_product(spec):
+            report = q2_fixture(owner, key, spec, "Synthetic editorial test")
+            assert report["product_advisory_sha256"] == digest(advisory)
+            report["product_advisory_sha256"] = foreign_pin
+            return report
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=64, height=96,
+                fps=2, critique=wrong_product, build_scene=lambda *a: pytest.fail("foreign product built"))
+        assert rows(owner) == initial
+        assert not (lane._root(owner, key) / "scenes").exists()
     result = run(owner, key, assets, grants)
     assert [r.status for r in result] == ["SUCCESS"]*3
     location = lane._root(owner, key)
@@ -437,7 +489,7 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
 
     def review(spec):
         events.append("critique")
-        return {s.scene_id: "Show thumb contact and matching horizontal scroll" for s in spec.scenes}
+        return q2_fixture(owner, key, spec, "Show thumb contact and matching horizontal scroll")
 
     def build(scene, lines, note, folder):
         assert events[0] == "critique" and "contact" in note
@@ -491,12 +543,107 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
     assert events == ["critique", *assets]
 
 
+def test_q2_rejects_legacy_or_material_failure_before_first_builder_then_revised_review(direct, tmp_path):
+    owner, key, assets, grants = prepare(direct, tmp_path)
+    calls = []
+    first = lane.Q2_CRITERIA[0]
+
+    def build(scene, lines, note, folder):
+        calls.append((scene.scene_id, note))
+        target = folder / "scene.png"
+        target.write_bytes(png(30 * len(calls)))
+        return {"path": str(target), "asset_origin": "SYNTHETIC_FIXTURE"}
+
+    settings = dict(width=64, height=96, fps=2, build_scene=build)
+    def run(critique):
+        return lane.run_direct_local_lifecycle(owner, key, grants=grants, critique=critique, **settings)
+
+    def invalid(change):
+        def critique(spec):
+            report = q2_fixture(owner, key, spec, "Repeat exact source-aligned planned action")
+            change(report)
+            return report
+        return critique
+
+    def grade(report, value, criterion=first):
+        report["criteria"][criterion]["score"] = value
+
+    def issue(report, severity):
+        report["unresolved_issues"] = [{"severity": severity, "reason": "Planned payoff cannot be witnessed",
+            "scene_refs": [next(iter(assets))]}]
+
+    initial = rows(owner)
+    for critique in (
+        lambda spec: None,
+        lambda spec: {s.scene_id: "Good" for s in spec.scenes},
+        invalid(lambda r: r.update(schema_version="legacy")),
+        invalid(lambda r: r.update(spec_sha256="0"*64)),
+        invalid(lambda r: r.update(package_sha256="1"*64)),
+        invalid(lambda r: r.update(product_advisory_sha256="2"*64)),
+        invalid(lambda r: r.update(objective_mode="UNKNOWN")),
+        invalid(lambda r: r.update(objective_reason=" ")),
+        invalid(lambda r: grade(r, 1.59)),  # exactly 7.99, never rounded up
+        invalid(lambda r: grade(r, float("nan"))),
+        invalid(lambda r: grade(r, float("inf"))),
+        invalid(lambda r: grade(r, True)),
+        invalid(lambda r: grade(r, 2.01)),
+        invalid(lambda r: [grade(r, 2, c) for c in lane.Q2_CRITERIA] + [grade(r, 0)]),  # total 8, still refuses
+        invalid(lambda r: r["criteria"][first].update(status="UNMET", score=2)),
+        invalid(lambda r: r["criteria"][first].update(reason=" ")),
+        invalid(lambda r: r["criteria"][first].update(evidence=[])),
+        invalid(lambda r: r["criteria"][first].update(scene_refs=["foreign"])),
+        invalid(lambda r: r["criteria"].pop(first)),
+        invalid(lambda r: issue(r, "P0")),
+        invalid(lambda r: issue(r, "P1")),
+        invalid(lambda r: r["scene_notes"].pop(next(iter(assets)))),
+        invalid(lambda r: r["scene_notes"].update(foreign="Foreign scene")),
+        invalid(lambda r: r["scene_notes"].update({next(iter(assets)): " "})),
+    ):
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            run(critique)
+        root = lane._root(owner, key)
+        assert calls == [] and rows(owner) == initial
+        assert not (root / "scenes").exists() and not (root / "intent.json").exists()
+
+    def revised(spec):
+        report = q2_fixture(owner, key, spec, "Revised source-aligned plan, show planned effect")
+        issue(report, "P2")  # non-material preference may remain
+        return report
+    result = run(revised)
+    assert [r.status for r in result] == ["SUCCESS"] * 3
+    assert calls == [(scene_id, "Revised source-aligned plan, show planned effect") for scene_id in assets]
+    before = rows(owner)
+    # Reconciliation of an accepted build never substitutes/re-runs critique.
+    assert [r.event for r in run(lambda spec: pytest.fail("review replay"))] == [r.event for r in result]
+    assert rows(owner) == before and len(calls) == len(assets)
+
+
+def test_q2_intentional_static_does_not_require_product_action(direct, tmp_path):
+    owner, key, assets, grants = prepare(direct, tmp_path, static=True)
+    calls = []
+    def critique(spec):
+        assert "Intentional still editorial" in spec.narrative_intention
+        report = q2_fixture(owner, key, spec, "Retain the intentionally static scene and readable caption",
+                            mode="STATIC_INTENTIONAL")
+        report["objective_reason"] = "Selected fixture explicitly intends a static editorial composition."
+        return report
+    def build(scene, lines, note, folder):
+        calls.append(scene.scene_id)
+        target = folder / "still.png"
+        target.write_bytes(png(30 * len(calls)))
+        return {"path": str(target), "asset_origin": "SYNTHETIC_FIXTURE"}
+    result = lane.run_direct_local_lifecycle(owner, key, grants=grants, width=64, height=96,
+                                            fps=2, critique=critique, build_scene=build)
+    assert [r.status for r in result] == ["SUCCESS"] * 3
+    assert calls == list(assets)
+
+
 def test_script_first_invalid_settings_do_not_create_scenes(direct, tmp_path):
     owner, key, assets, grants = prepare(direct, tmp_path)
     calls = []
     def critique(spec):
         calls.append("critique")
-        return {s.scene_id: "Visible result" for s in spec.scenes}
+        return q2_fixture(owner, key, spec, "Visible result")
     def build(scene, lines, note, folder):
         calls.append(scene.scene_id)
         target = folder / "scene.png"
@@ -525,7 +672,7 @@ def test_script_first_m6_validation_before_effect_and_valid_retry(direct, tmp_pa
     calls = []
     def critique(spec):
         calls.append("critique")
-        return {s.scene_id: "Show actual result" for s in spec.scenes}
+        return q2_fixture(owner, key, spec, "Show actual result")
     def build(scene, lines, note, folder):
         calls.append(scene.scene_id)
         target = folder / "scene.png"
