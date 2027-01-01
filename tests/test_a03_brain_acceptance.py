@@ -939,6 +939,139 @@ def test_before_caption(direct, tmp_path, setup, result, caption, mode):
         assert not seen and not (lane._root(owner, key) / "scenes").exists()
 
 
+@pytest.mark.parametrize("question,setup,clue,reveal", [
+    ("Quán đã đóng rồi sao?", "Biển ngoài cửa lật vào trong", "Ánh sáng lọt dưới ô nhỏ",
+     "Ô nhận hàng mở, người bán đẩy túi bánh ra"),
+    ("Cả đội quên sinh nhật à?", "Ghế trong phòng họp trống", "Dải giấy màu thò khỏi rèm",
+     "Rèm mở, đồng đội cùng nâng tấm thiệp"),
+])
+@pytest.mark.parametrize("mode", ["clean", "crlf", "cross", "gap", "early_end", "other", "third",
+                                  "script", "note", "late_swap", "wrong_cut", "blend", "no_answer", "wrong_scene", "answer_text", "qa"])
+def test_question_across_cut(direct, tmp_path, question, setup, clue, reveal, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from ai_commerce.media.files import hash_file
+    from ai_commerce.production_orchestration import direct_local_lifecycle as lane
+    from test_a03_upgrade_v11 import production_spec_payload
+    from test_direct_local_lifecycle import q2_fixture
+
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-26.v1", question=question,
+                              fit_reason="Một câu hỏi nối hai hình trước khi có lời giải")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Nêu đáp án", "Giữ câu hỏi")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Hình sau chỉ minh họa lời"
+    body["r2"]["critique"][1]["text"] = "Cần một dấu hiệu đổi cách đọc"
+    body["r2"]["select"]["rationale"] = "Bỏ chữ ngay sau cảnh đầu"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Đời thường", lighting_direction="Sáng xiên",
+                physics_invariants=["Giữ vị trí cửa và rèm"], temporal_invariants=["Giữ trục"], creative_freedoms=["Màu nền"])
+    first, second = plan["scenes"]
+    first.update(duration_seconds=1.5, state_s0="Nhìn từ ngoài", action="Mở khung", state_s1=setup,
+                 visual_style="Đời thường", lighting="Sáng xiên", camera=dict(framing="Rộng", lens="35mm", movement="Lùi"))
+    second.update(duration_seconds=1.25, state_s0=setup, action="Lướt nhanh qua chi tiết", state_s1=clue,
+                  visual_style="Đời thường", lighting="Sáng xiên", camera=dict(framing="Cận", lens="50mm", movement="Ngang"))
+    plan["scenes"].append(dict(second, scene_id="s3", order=3, state_s0=clue, action=reveal,
+                               state_s1="Thấy rõ người phía trong", camera=first["camera"].copy()))
+    plan["transitions"][0].update(kind="cut", notes="Giữ trục")
+    plan["transitions"].append(dict(from_scene_id="s2", to_scene_id="s3", kind="cut", notes="Mở rộng"))
+    for target in plan["media_targets"]:
+        target["scene_refs"] = ["s1", "s2", "s3"]
+    plan["script"][0]["delivery_notes"] = question
+    plan["script"][1]["delivery_notes"] = "Bỏ câu hỏi"
+    plan["script"].append(dict(plan["script"][1], scene_id="s3", segment_id="seg3", delivery_notes="Chỉ hình"))
+    plan["qa_expectations"][0].update(criterion=setup, verification_method="Xem khung mở", claim_authority="HYPOTHESIS")
+    body["r3"].update(production_spec=plan, hypotheses=["Một lần hỏi là đủ"])
+    baseline = wire(body)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    second["action"] = "Dừng trên dấu hiệu " + clue
+    plan["script"][1]["delivery_notes"] = question if mode != "script" else "Chữ khác"
+    if mode == "blend":
+        plan["transitions"][1]["kind"] = "dissolve"
+    if mode == "wrong_cut":
+        first["duration_seconds"], second["duration_seconds"] = 1.75, 1
+    check = question + " — giữ tới hết " + clue
+    plan["qa_expectations"].append(dict(check_id="carry", target="scene:s2", criterion=check,
+        verification_method="Đọc hai phía điểm cắt và lúc bỏ chữ", claim_authority="HYPOTHESIS",
+        verification_status="UNVERIFIED"))
+    notes = {"s1": question, "s2": check, "s3": question if mode == "note" else reveal}
+    if mode == "answer_text":
+        plan["scenes"][2]["action"] += "  " + question.upper().replace(" ", "  ")
+    elif mode == "qa":
+        plan["qa_expectations"][-1]["criterion"] = "Chỉ kiểm nền"
+    spec = ProductionPackageSpec.from_dict(plan)
+    plain = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=lambda _: notes)
+    assert plain(spec) == notes
+    path = tmp_path / "editorial.srt"
+    text = (f"1\n00:00:00,000 --> 00:00:01,500\n{question}\n\n"
+            f"2\n00:00:01,500 --> 00:00:02,750\n{question}\n")
+    if mode == "cross":
+        text = f"1\n00:00:00,000 --> 00:00:02,750\n{question}\n"
+    elif mode == "crlf":
+        text = text.replace("\n", "\r\n")
+    elif mode == "gap":
+        text = text.replace("01,500 -->", "01,501 -->")
+    elif mode == "early_end":
+        text = text.replace("02,750", "02,749")
+    elif mode == "other":
+        text = text.replace(question, "Hỏi ai?", 1)
+    elif mode == "third":
+        text += f"\n3\n00:00:02,750 --> 00:00:03,500\n{question}\n"
+    path.write_bytes(text.encode())
+    review = study.question_across_cut(plain, sidecar_sha256=lambda: hash_file(path)[0])
+    clean = mode in {"clean", "crlf"}
+    assert review(spec) == (notes if clean or mode in {"late_swap", "no_answer", "wrong_scene"} else None)
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert loaded == spec
+    report = q2_fixture(owner, key, loaded, question, mode="EDITORIAL_REVEAL")
+    report["scene_notes"] = notes
+    if mode == "no_answer":
+        report["criteria"]["objective_action_or_information_payoff"]["scene_refs"] = ["s1", "s2"]
+    inputs = m.direct_question_inputs(
+        study, plain, report=report, scene_id="s1" if mode == "wrong_scene" else "s2",
+        objective_mode="EDITORIAL_REVEAL", subtitles_srt=str(path), subtitle_origin="SYNTHETIC_FIXTURE")
+    if mode == "late_swap":
+        path.write_bytes(text.replace(question, "Đổi sau phê bình").encode())
+
+    class AnswerReached(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        seen.append(scene.scene_id)
+        assert note == notes[scene.scene_id] and lines == (spec.script[scene.order - 1],)
+        if scene.scene_id == "s3":
+            assert seen == ["s1", "s2", "s3"] and lines[0].delivery_notes == "Chỉ hình"
+            assert [s["start_frame"] for s in lane.bridge._timeline(loaded, 24)] == [0, 36, 66]
+            raise AnswerReached
+        assert lines[0].delivery_notes == question
+        return {"path": str(folder / "unused.png")}
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    error, reason = OrchestrationError, "DIRECT_SCRIPT_REVISE"
+    if mode in {"cross", "wrong_cut"}:
+        error, reason = lane.bridge.E01Error, "M6_SRT_SCENE_ALIGNMENT"
+    with pytest.raises(AnswerReached if clean else error, match=None if clean else reason):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        build_scene=observe, **inputs)
+    if not clean:
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+
+
 def test_direct_native_origin_is_not_convertible(direct):
     from ai_commerce.opportunity.bridge.cli import run_automation
     owner, key, _, scope, req = direct

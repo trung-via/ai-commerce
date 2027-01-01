@@ -345,6 +345,62 @@ class SceneStudy:
 
         return review
 
+    def question_across_cut(self, study_review, *, sidecar_sha256):
+        """Opt-in brief: one silent question over two shots, then a clean answer.
+
+        Bind the same file passed to direct local via a live digest callback.
+        Compare to a canonical two-cue UTF-8 SRT, not a second general parser.
+        M6 still owns subtitle validity, custody and scene alignment.
+        """
+        from fractions import Fraction
+
+        _need(callable(study_review) and callable(sidecar_sha256), "missing review or subtitle reader")
+        _need(len(self.question.splitlines()) == 1 and self.question == self.question.strip(),
+              "expected a single line question")
+
+        def clock(ms):
+            seconds, millis = divmod(int(ms), 1000)
+            minutes, seconds = divmod(seconds, 60)
+            hours, minutes = divmod(minutes, 60)
+            return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
+
+        def review(spec):
+            if (type(spec) is not ProductionPackageSpec or spec.narrative_intention != self.question
+                    or spec.audio.mode != "SILENCE" or len(spec.scenes) != 3
+                    or any(t.kind != "cut" for t in spec.transitions)
+                    or tuple(s.scene_id for s in spec.script) != tuple(s.scene_id for s in spec.scenes)):
+                return None
+            first, second, answer = spec.script
+            if first.delivery_notes != self.question or second.delivery_notes != self.question:
+                return None
+            durations = [Fraction(str(s.duration_seconds)) * 1000 for s in spec.scenes[:2]]
+            if any(ms.denominator != 1 for ms in durations):
+                return None
+            cut, end = clock(durations[0]), clock(sum(durations))
+            cues = (f"1\n00:00:00,000 --> {cut}\n{self.question}\n\n"
+                    f"2\n{cut} --> {end}\n{self.question}\n")
+            notes = study_review(spec)
+            if (type(notes) is not dict or any(type(notes.get(s.scene_id)) is not str for s in spec.script)
+                    or self.question not in notes[first.scene_id] or self.question not in notes[second.scene_id]):
+                return None
+
+            def words(text):
+                return " ".join(_norm(text).split())
+
+            last = spec.scenes[-1]
+            if any(words(self.question) in words(value) for value in (
+                    last.action, last.state_s0, last.state_s1, answer.delivery_notes or "", notes[answer.scene_id])):
+                return None
+            if not any(q.target == f"scene:{second.scene_id}" and q.criterion == notes[second.scene_id]
+                       and q.claim_authority == "HYPOTHESIS" and q.verification_status == "UNVERIFIED"
+                       for q in spec.qa_expectations):
+                return None
+            expected = {sha256_bytes(cues.replace("\n", sep).encode("utf-8")) for sep in ("\n", "\r\n")}
+            actual = sidecar_sha256()
+            return notes if type(actual) is str and actual in expected else None
+
+        return review
+
     def paired_ending(self, record, *, baseline, candidate, alternative, scene_id, intended_result, contrast_result, critique):
         """Opt-in two-shot silent comparison. Persist only the candidate.
 
