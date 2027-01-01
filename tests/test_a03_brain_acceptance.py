@@ -432,6 +432,132 @@ def _transfer(tmp_path, body):
     return dict(response_path=path, response_sha256=bytes_digest(raw))
 
 
+@pytest.mark.parametrize("trim", [36, 37])
+@pytest.mark.parametrize("question,initial,action,result,finish,end,anchor", [
+    ("Khay nào trượt?", "Hai khay ngang vạch", "Kéo khay phải về phía máy",
+     "Khay phải nhô ra, khay trái sát vạch", "Buông núm", "Khay phải còn nhô",
+     "Mép trái đứng tại vạch khi mép phải tiến"),
+    ("Kim nào trở về trước?", "Hai kim lệch khỏi số không", "Nhả đồng thời hai cần",
+     "Kim trên về không, kim dưới còn lệch", "Đợi kim dưới về", "Hai kim cùng về không",
+     "Kim dưới còn lệch lúc kim trên về không"),
+])
+def test_paired_framing_readback(direct, tmp_path, trim, question, initial, action, result, finish, end, anchor):
+    from ai_commerce.creative.brain_aggregate import PairedFraming, SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-06.v1", question=question,
+                              fit_reason="Cần so sánh hai trạng thái đồng thời")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Cận chi tiết", "So hai vùng")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["select"]["rationale"] = "Ưu tiên vật chuyển động"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tự nhiên", lighting_direction="Hắt đều",
+                physics_invariants=["Đế cố định"], temporal_invariants=["Giữ thứ tự"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((initial, action, result), (result, finish, end))):
+        plan["scenes"][i].update(duration_seconds=(2.5, 1.5)[i], state_s0=a, action=b, state_s1=c,
+                                 lighting="Hắt đều", visual_style="Tự nhiên",
+                                 camera=dict(framing=("Cận một vùng", "Thấy cả hai")[i],
+                                             lens="50mm", movement="tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ trục")
+    plan["script"][0]["delivery_notes"] = "Im lặng, theo vật đang chuyển động"
+    plan["script"][1]["delivery_notes"] = "Im lặng, giữ kết quả"
+    plan["qa_expectations"][0].update(criterion="Thấy vật chuyển động", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Một vùng là đủ"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["camera"]["framing"] = "Cùng thấy hai vùng và đế"
+    plan["script"][0]["delivery_notes"] = "Im lặng, giữ đồng thời hai vùng suốt s1"
+    boxes = ((36, 440, 300, 800), (420, 440, 684, 800)) if "Khay" in question else (
+        (100, 650, 620, 900), (100, 380, 620, 610))
+    pair = PairedFraming("t2", "s1", 720, 1280, (trim, 0, 720 - trim, 1280), *boxes)
+    notes = {"s1": anchor, "s2": finish}
+    check = dict(check_id="pair", criterion=anchor)
+    plan["qa_expectations"][0] = pair.expectation(**check).to_dict()
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1",
+                             critique=pair.preflight(lambda _: notes, **check))
+    assert review(old) is None
+    actual = ProductionPackageSpec.from_dict(plan)
+    blocked = trim == 37 and "Khay" in question
+    assert review(actual) == (None if blocked else notes)
+    assert pair.preflight(lambda _: None, **check)(actual) is None
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == (None if blocked else notes)
+
+    from ai_commerce.production_orchestration import direct_local_lifecycle as lane
+
+    class InputObserved(Exception):
+        pass
+
+    def observe(scene, lines, note, folder):
+        assert not blocked and scene == actual.scenes[0] and note == anchor
+        assert lines == tuple(s for s in actual.script if s.scene_id == "s1")
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    expected = pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE") if blocked else pytest.raises(InputObserved)
+    with expected:
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
+def test_paired_framing_crop_and_target_drift():
+    from ai_commerce.creative.brain_aggregate import PairedFraming, CreativeValidationError
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    spec = production_spec_payload(silent=True)
+    pair = PairedFraming("t2", "s1", 90, 160, (5, 0, 85, 160), (5, 5, 25, 60), (65, 8, 85, 64))
+    check = dict(check_id="pair", criterion="Hold both")
+    seen = []
+    for left, right, missing in ((6, 85, ("reference",)), (5, 84, ("subject",)),
+                                  (6, 84, ("reference", "subject"))):
+        bad = replace(pair, visible=(left, 0, right, 160))
+        assert bad.clipped() == missing
+        current = replace(spec, qa_expectations=(bad.expectation(**check),))
+        assert bad.preflight(seen.append, **check)(current) is None
+    review = pair.preflight(seen.append, **check)
+    review(current)
+    valid = replace(spec, qa_expectations=(pair.expectation(**check),))
+    still, video = valid.media_targets
+    for delta in (dict(aspect_ratio="16:9"), dict(scene_refs=("s2",)), dict(media_kind="image")):
+        review(replace(valid, media_targets=(still, replace(video, **delta))))
+    assert not seen
+    review(valid)
+    assert seen == [valid]
+    for box in ((True, 0, 1, 2), (0, 0, 91, 1), (0, 0, 0, 2), pair.subject):
+        with pytest.raises(CreativeValidationError):
+            replace(pair, reference=box)
+
+
+def test_paired_framing_does_not_infer_disclosure_from_action():
+    from ai_commerce.creative.brain_aggregate import PairedFraming
+
+    # Hypothetical 4:5 window on the existing 9:16 illustration.
+    action = PairedFraming("preview", "s2", 1080, 1920, (0, 285, 1080, 1635),
+                           (579, 592, 601, 752), (158, 1240, 958, 1504))
+    labels = replace(action, reference=(60, 60, 503, 121), subject=(200, 1790, 880, 1830))
+    assert action.clipped() == ()
+    assert labels.clipped() == ("reference", "subject")
+    assert replace(labels, visible=(0, 510, 1080, 1860)).clipped() == ("reference",)
+    assert replace(labels, visible=(0, 0, 1080, 1920)).clipped() == ()
+
+
 def test_direct_register_accept_r2_r3_readiness_no_wake(direct, tmp_path, monkeypatch):
     owner, key, store, scope, req = direct
     task = m.register_a03_direct_task(owner, key)
