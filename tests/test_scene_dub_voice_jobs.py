@@ -60,6 +60,42 @@ class VoiceJobsTest(unittest.TestCase):
         self.assertEqual((self.root/"a"/"cue_001.wav").read_bytes(),
                          (self.root/"b"/"cue_001.wav").read_bytes())
 
+    def test_third_stock_voice_exact_receipt_and_cache_separation(self):
+        a = job()
+        b = job(wav="cue_002.wav", voice_id="stock_thien_minh", role="B")
+        c = job(wav="cue_003.wav", voice_id="stock_hai_dang", role="C")
+        out = self.root / "three"
+        receipts = generate_jobs([a, b, c], self.cache, out, self.produce, IDENTITY)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len({r["key"] for r in receipts}), 3)
+        self.assertEqual(receipts[2]["request"]["stock_preset"], "Hải Đăng")
+        self.assertEqual(receipts[2]["request"]["voice_id"], "stock_hai_dang")
+        self.assertEqual(validate_receipt(c, out/c["wav"], receipts[2], IDENTITY), receipts[2])
+        with self.assertRaisesRegex(ValueError, "VOICE_RECEIPT_MISMATCH"):
+            validate_receipt(dict(c, voice_id="stock_thien_minh"),
+                             out/c["wav"], receipts[2], IDENTITY)
+        replay = generate_jobs([a, b, c], self.cache, self.root/"again", self.produce, IDENTITY)
+        self.assertEqual(receipts, replay)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_fourth_stock_voice_three_male_roles_exact_receipt(self):
+        a = job(voice_id="stock_hai_dang", role="Tony")
+        b = job(wav="cue_002.wav", voice_id="stock_thien_minh", role="Steve")
+        c = job(wav="cue_003.wav", voice_id="stock_pham_tuyen", role="Scott")
+        out = self.root / "three_male_roles"
+        receipts = generate_jobs([a, b, c], self.cache, out, self.produce, IDENTITY)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len({r["key"] for r in receipts}), 3)
+        self.assertEqual(receipts[2]["request"]["stock_preset"], "Ph\u1ea1m Tuy\u00ean")
+        self.assertEqual(receipts[2]["request"]["voice_id"], "stock_pham_tuyen")
+        self.assertEqual(validate_receipt(c, out/c["wav"], receipts[2], IDENTITY), receipts[2])
+        with self.assertRaisesRegex(ValueError, "VOICE_RECEIPT_MISMATCH"):
+            validate_receipt(dict(c, voice_id="stock_hai_dang"),
+                             out/c["wav"], receipts[2], IDENTITY)
+        self.assertEqual(receipts, generate_jobs([a, b, c], self.cache,
+                          self.root/"again", self.produce, IDENTITY))
+        self.assertEqual(len(self.calls), 3)
+
     def test_wrong_voice_text_delivery_version_and_bytes(self):
         a = job()
         out = self.root/"a"
@@ -143,7 +179,7 @@ class VoiceJobsTest(unittest.TestCase):
         receipt, = generate_jobs([a], self.cache, out, self.produce, IDENTITY)
         self.assertEqual(validate_receipt(a, out/a["wav"], out/"cue_001.json", IDENTITY), receipt)
         self.assertEqual(receipt["delivery_applied"], "stock_preset_only")
-        self.assertEqual(set(STOCK_VOICES), {"stock_mai_anh", "stock_thien_minh"})
+        self.assertEqual(set(STOCK_VOICES), {"stock_mai_anh", "stock_thien_minh", "stock_hai_dang", "stock_pham_tuyen"})
 
 if __name__ == "__main__":
     unittest.main()

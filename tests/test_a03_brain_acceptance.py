@@ -603,10 +603,14 @@ def test_pin_original_before_write_never_accepts_second_answer(direct, tmp_path,
 @pytest.mark.parametrize("tool,gesture,actual,foil", [
     ("nhíp", "Khép hai đầu nhíp", "hạt mè trên bánh nhỏ", "viên đá trên nhẫn"),
     ("cọ", "Xoay cổ tay một vòng", "lông mày trên củ khoai", "nét mực trên tranh"),
+    ("ống bản vẽ", "Đưa ống ngang", "ống nằm trong tay người bên phải", "ống nằm trên giá giữa bàn"),
+    ("khay vé", "Trượt khay trên bàn", "khay được người bên phải giữ lại", "khay dừng ở thanh chắn"),
 ])
 @pytest.mark.parametrize("mode", ["clear", "title", "qa", "method", "key", "reason", "setup", "hint", "light",
                                   "cut", "clock", "framing", "entry",
-                                  "result", "paraphrase", "same_meaning", "same_action", "same_cue", "veto", "stale", "note"])
+                                  "result", "paraphrase", "same_meaning", "same_action", "same_cue", "veto", "stale", "note",
+                                  "q2_notes", "q2_mode", "q2_payoff", "q2_spec", "q2_package",
+                                  "q2_advisory", "q2_p1", "q2_low", "q2_legacy"])
 def test_paired_ending(direct, tmp_path, tool, gesture, actual, foil, mode):
     from copy import deepcopy
     from ai_commerce.creative.brain_aggregate import SceneStudy
@@ -617,8 +621,13 @@ def test_paired_ending(direct, tmp_path, tool, gesture, actual, foil, mode):
     owner, key, store, _, _ = direct
     task = m.register_a03_direct_task(owner, key)
     question = f"Động tác với {tool} ban đầu thực ra để làm gì?"
-    study = SceneStudy.select(task, lesson="AC5-23.v1", question=question,
-                              fit_reason="Đích của một động tác tỉ mỉ có thể đổi cách hiểu")
+    handoff = tool in {"ống bản vẽ", "khay vé"}
+    reason = "Đích của một động tác tỉ mỉ có thể đổi cách hiểu"
+    if handoff:
+        question = "Khi trở lại khung rộng, chi tiết nào cho thấy hai người đã phối hợp?"
+        reason = "Cùng đứng gần một vật chưa chứng minh người thứ hai tiếp nhận"
+    study = SceneStudy.select(task, lesson="AC5-24.v1" if handoff else "AC5-23.v1",
+                              question=question, fit_reason=reason)
     body = _body(task)
     body["skills_applied"] = ["creative-director", "creative-research-evidence",
                               "creative-realism-intelligence", "creative-quality-intelligence",
@@ -637,11 +646,24 @@ def test_paired_ending(direct, tmp_path, tool, gesture, actual, foil, mode):
     action = f"Hạ máy theo {tool}, thấy đầu dụng cụ chạm rồi rời để lộ {actual}"
     criterion = f"Đọc được liên hệ giữa {tool} và {actual} trong s2"
     cue = f"Im lặng. Giữ tiếp xúc rồi rút {tool}, giữ rõ {actual}"
-    for i, (x, y, z) in enumerate(((f"Tay nâng {tool}", intention, start),
-                                   (start, "Rút tay trước khi hạ máy", actual))):
+    entry, weak = f"Tay nâng {tool}", "Rút tay trước khi hạ máy"
+    method = "Xem đầu dụng cụ, tiếp xúc và đích"
+    if handoff:
+        entry = f"Hai người hai bên bàn, người bên trái giữ {tool} bằng tay phải"
+        intention = gesture + " về giữa bàn, thu khung vào tay đưa"
+        start = f"Tay phải người bên trái giữ {tool} giữa bàn"
+        weak = "Mở rộng sau khi tay đưa đã rút, chỉ thấy kết quả"
+        action = f"Mở rộng trước khi buông, thấy cả hai tay và điểm đỡ, tay đưa rút sau khi {actual}"
+        criterion = f"Thấy {actual} trước lúc người bên trái buông và vật vẫn ổn định khi tay rút"
+        cue = f"Im lặng. Giữ cả hai tay tới khi {actual}, rồi giữ nhịp rút tay"
+        method = "Xem ai hoặc vật gì đỡ trước khi buông và sau khi tay đưa rút"
+    for i, (x, y, z) in enumerate(((entry, intention, start), (start, weak, actual))):
         plan["scenes"][i].update(duration_seconds=2, state_s0=x, action=y, state_s1=z,
                                 lighting="Sáng mềm", visual_style="Đời thường",
                                 camera=dict(framing="Cận tay", lens="50mm", movement="Tĩnh" if not i else "Chúc xuống"))
+    if handoff:
+        for scene, movement in zip(plan["scenes"], ("Thu khung vào tay đưa", "Mở khung tới hai người")):
+            scene["camera"].update(framing="Hai tay và mặt bàn", movement=movement)
     plan["transitions"][0].update(kind="cut", notes="Khớp cổ tay")
     plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
     plan["script"][1]["delivery_notes"] = "Im lặng. Chỉ giữ kết quả"
@@ -652,7 +674,7 @@ def test_paired_ending(direct, tmp_path, tool, gesture, actual, foil, mode):
     plan["scenes"][1]["action"] = action
     plan["script"][1]["delivery_notes"] = cue
     plan["qa_expectations"].append(dict(check_id="link", target="scene:s2", criterion=criterion,
-        verification_method="Xem đầu dụng cụ, tiếp xúc và đích", claim_authority="HYPOTHESIS",
+        verification_method=method, claim_authority="HYPOTHESIS",
         verification_status="UNVERIFIED"))
     body["r2"]["select"]["rationale"] = study.rationale
     body["r3"]["hypotheses"] = [study.rationale]
@@ -713,10 +735,10 @@ def test_paired_ending(direct, tmp_path, tool, gesture, actual, foil, mode):
     review = study.paired_ending(task, baseline=baseline, candidate=wire(body), alternative=wire(other),
                                  scene_id="s2", intended_result=actual, contrast_result=foil, critique=critique)
     current = ProductionPackageSpec.from_dict(plan)
-    expected = notes if mode == "clear" else None
+    expected = notes if mode == "clear" or mode.startswith("q2_") else None
     assert review(old) is None and review(ProductionPackageSpec.from_dict(alt)) is None
     assert review(current) == expected
-    assert calls == ([foil] if mode in {"clear", "veto", "note"} else [])
+    assert calls == ([foil] if expected or mode in {"veto", "note"} else [])
     output_fps = 24
     first, second = current.scenes
     accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
@@ -738,6 +760,35 @@ def test_paired_ending(direct, tmp_path, tool, gesture, actual, foil, mode):
         swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
         assert lane.bridge._timeline(swapped, output_fps) == timeline
         assert review(swapped) is None
+
+    from test_direct_local_lifecycle import q2_fixture
+    report = q2_fixture(owner, key, loaded, intention)
+    report["scene_notes"] = dict(notes)
+    payoff = report["criteria"]["objective_action_or_information_payoff"]
+    if mode == "q2_notes":
+        report["scene_notes"]["s2"] = "Chỉ thấy kết quả"
+    elif mode == "q2_mode":
+        report["objective_mode"] = "STATIC_INTENTIONAL"
+    elif mode == "q2_payoff":
+        payoff["scene_refs"] = ["s1"]
+    elif mode == "q2_spec":
+        report["spec_sha256"] = "a" * 64
+    elif mode == "q2_package":
+        report["package_sha256"] = "b" * 64
+    elif mode == "q2_advisory":
+        report["product_advisory_sha256"] = "c" * 64
+    elif mode == "q2_p1":
+        report["unresolved_issues"] = [dict(severity="P1", reason="Thiếu vật thật", scene_refs=["s2"])]
+    elif mode == "q2_low":
+        payoff["score"] = 1.59
+    if mode != "q2_legacy":
+        review = study.with_q2(review, report=report, scene_id="s2", objective_mode="ACTION_LED")
+        if mode == "clear":
+            assert review(loaded) == report
+            assert review(swapped) is None
+            report["scene_notes"].clear()
+    if mode.startswith("q2_"):
+        expected = None
 
     class InputObserved(Exception):
         pass

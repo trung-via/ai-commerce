@@ -13,7 +13,8 @@ import wave
 RATE = 48000
 CACHE_SCHEMA = "SceneDubVoiceReceipt.v1"
 SCHEMA = "SceneDubVoiceReceipt.v2"
-STOCK_VOICES = {"stock_mai_anh": "Mai Anh", "stock_thien_minh": "Thiện Minh"}
+STOCK_VOICES = {"stock_mai_anh": "Mai Anh", "stock_thien_minh": "Thiện Minh",
+                "stock_hai_dang": "Hải Đăng", "stock_pham_tuyen": "Phạm Tuyên"}
 MAX_FRAMES = RATE * 180
 MAX_BYTES = MAX_FRAMES * 2 + 65536
 _NAME = re.compile(r"cue_[0-9]{3,6}\.wav\Z")

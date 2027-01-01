@@ -266,6 +266,35 @@ class SceneStudy:
         return cls(_hash(record), require_text(lesson, "versioned lesson"),
                    require_text(question, "viewer question"), require_text(fit_reason, "brief fit"))
 
+    @staticmethod
+    def with_q2(study_review, *, report, scene_id, objective_mode):
+        """Bind a study's notes to an authored report for the direct lifecycle.
+
+        Keep artistic judgment with the critic. The lifecycle still owns report
+        validation, including package and advisory binding, scores and vetoes.
+        """
+        _need(callable(study_review), "missing study review")
+        require_text(scene_id, "study scene")
+        require_text(objective_mode, "study objective")
+        frozen = canonical_bytes(json_object(report)) if type(report) is dict else None
+
+        def critique(spec):
+            if frozen is None or type(spec) is not ProductionPackageSpec:
+                return None
+            submitted = read_json(frozen.decode("utf-8"))
+            criteria = submitted.get("criteria")
+            payoff = criteria.get("objective_action_or_information_payoff") if type(criteria) is dict else None
+            refs = payoff.get("scene_refs") if type(payoff) is dict else None
+            if (submitted.get("objective_mode") != objective_mode or submitted.get("spec_sha256") != _hash(spec.to_dict())
+                    or type(refs) is not list or scene_id not in refs):
+                return None
+            notes = study_review(spec)
+            if type(notes) is not dict or scene_id not in notes or notes != submitted.get("scene_notes"):
+                return None
+            return submitted
+
+        return critique
+
     def paired_ending(self, record, *, baseline, candidate, alternative, scene_id, intended_result, contrast_result, critique):
         """Opt-in two-shot silent comparison. Persist only the candidate.
 
@@ -337,8 +366,8 @@ class SceneStudy:
     def preflight(self, record, *, baseline, candidate, scene_id, critique):
         """Compare uncommitted alternatives. Never persist or alter the one original answer.
 
-        Return a critique(spec) callback bound to the exact proposed spec. The caller
-        must still obtain normal owner acceptance, A04 readback and editorial critique.
+        Return a notes callback bound to the exact proposed spec. For direct local
+        work use with_q2 with the authored report. The caller must still obtain normal owner acceptance, A04 readback and editorial critique.
         """
         _need(self.binding == _hash(record), "study task changed")
         inputs = direct_a03_inputs(record)
