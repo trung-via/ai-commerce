@@ -618,6 +618,41 @@ def test_q2_rejects_legacy_or_material_failure_before_first_builder_then_revised
     assert rows(owner) == before and len(calls) == len(assets)
 
 
+@pytest.mark.parametrize("mutation", ["spec", "package"])
+def test_q2_callback_cannot_change_accepted_spec_or_backing_package(direct, tmp_path, mutation):
+    owner, key, assets, grants = prepare(direct, tmp_path)
+    _, pkg, _, _ = lane._source(owner, key)
+    original = pkg.read_bytes()
+    initial = rows(owner)
+    calls = []
+    def critique(spec):
+        if mutation == "spec":
+            # Frozen dataclasses are not a security boundary: the trusted
+            # callback can replace even a nested scene before returning.
+            object.__setattr__(spec.scenes[0], "action", "Changed to a repetitive photo zoom")
+        report = q2_fixture(owner, key, spec, "Synthetic opinion for the current object")
+        if mutation == "package":
+            pkg.write_bytes(original + b" ")
+        return report
+    def build(*args):
+        calls.append(args[0].scene_id)
+        pytest.fail("Builder saw a changed accepted input")
+    try:
+        error = "DIRECT_SCRIPT_REVISE" if mutation == "spec" else "DIRECT_PACKAGE_MISMATCH"
+        with pytest.raises(OrchestrationError, match=error):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=64, height=96,
+                fps=2, critique=critique, build_scene=build)
+    finally:
+        # Fixture only: restore the pre-existing exact bytes, never replace a
+        # real immutable receipt or replay a real invocation.
+        if pkg.read_bytes() != original:
+            pkg.write_bytes(original)
+    root = lane._root(owner, key)
+    assert calls == [] and rows(owner) == initial
+    assert not (root / "scenes").exists() and not (root / "intent.json").exists()
+    assert lane._source(owner, key)[1].read_bytes() == original
+
+
 def test_q2_intentional_static_does_not_require_product_action(direct, tmp_path):
     owner, key, assets, grants = prepare(direct, tmp_path, static=True)
     calls = []

@@ -501,7 +501,25 @@ def run_direct_local_lifecycle(owner, a10_request_sha256, *, grants, scene_asset
             # The author must challenge/revise the draft before acceptance.
             # Here bind that exact Q2 opinion before any fresh scene is built.
             require(bytes_digest(raw) == result.package_sha256, "DIRECT_PACKAGE_MISMATCH")
-            notes = _q2_directing_notes(critique(spec), spec=spec, package=package,
+            prior_spec_sha = digest(spec.to_dict())
+            review = critique(spec)
+            # Even frozen Python dataclasses can be mutated by a callback.
+            # Prove the exact input survived critique before trusting its report.
+            try:
+                after_spec_sha = digest(spec.to_dict())
+            except (AttributeError, TypeError, ValueError, RecursionError):
+                require(False, "DIRECT_SCRIPT_REVISE")
+            require(after_spec_sha == prior_spec_sha, "DIRECT_SCRIPT_REVISE")
+            try:
+                after_raw = read_local(pkg, limit=bridge.MAX_JSON)
+            except (OSError, ValueError):
+                require(False, "DIRECT_PACKAGE_MISMATCH")
+            require(after_raw == raw and bytes_digest(after_raw) == result.package_sha256,
+                    "DIRECT_PACKAGE_MISMATCH")
+            # Build from a fresh projection of the accepted bytes, not from
+            # a spec object the callback may still hold by reference.
+            spec = bridge.ProductionPackageSpec.from_dict(package["spec"])
+            notes = _q2_directing_notes(review, spec=spec, package=package,
                                         package_sha256=result.package_sha256)
             work = local_path(root / "scenes")
             require(not work.exists(), "DIRECT_SCENES_RECONCILE")
