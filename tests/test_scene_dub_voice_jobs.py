@@ -96,6 +96,26 @@ class VoiceJobsTest(unittest.TestCase):
                           self.root/"again", self.produce, IDENTITY))
         self.assertEqual(len(self.calls), 3)
 
+    def test_fifth_stock_voice_four_male_roles_exact_separation(self):
+        a = job(voice_id="stock_hai_dang", role="Thor")
+        b = job(wav="cue_002.wav", voice_id="stock_thien_minh", role="Tony")
+        c = job(wav="cue_003.wav", voice_id="stock_pham_tuyen", role="Hulk")
+        d = job(wav="cue_004.wav", voice_id="stock_minh_duc", role="Rhodey")
+        rows = [a, b, c, d]
+        out = self.root / "four_male_roles"
+        receipts = generate_jobs(rows, self.cache, out, self.produce, IDENTITY)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len({r["key"] for r in receipts}), 4)
+        self.assertEqual(receipts[3]["request"]["stock_preset"], "Minh \u0110\u1ee9c")
+        self.assertEqual(receipts[3]["request"]["voice_id"], "stock_minh_duc")
+        self.assertEqual(validate_receipt(d, out/d["wav"], receipts[3], IDENTITY), receipts[3])
+        with self.assertRaisesRegex(ValueError, "VOICE_RECEIPT_MISMATCH"):
+            validate_receipt(dict(d, voice_id="stock_pham_tuyen"),
+                             out/d["wav"], receipts[3], IDENTITY)
+        self.assertEqual(receipts, generate_jobs(rows, self.cache,
+                          self.root/"again", self.produce, IDENTITY))
+        self.assertEqual(len(self.calls), 4)
+
     def test_wrong_voice_text_delivery_version_and_bytes(self):
         a = job()
         out = self.root/"a"
@@ -179,7 +199,7 @@ class VoiceJobsTest(unittest.TestCase):
         receipt, = generate_jobs([a], self.cache, out, self.produce, IDENTITY)
         self.assertEqual(validate_receipt(a, out/a["wav"], out/"cue_001.json", IDENTITY), receipt)
         self.assertEqual(receipt["delivery_applied"], "stock_preset_only")
-        self.assertEqual(set(STOCK_VOICES), {"stock_mai_anh", "stock_thien_minh", "stock_hai_dang", "stock_pham_tuyen"})
+        self.assertEqual(set(STOCK_VOICES), {"stock_mai_anh", "stock_thien_minh", "stock_hai_dang", "stock_pham_tuyen", "stock_minh_duc"})
 
 if __name__ == "__main__":
     unittest.main()
