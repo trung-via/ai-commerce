@@ -345,6 +345,40 @@ class SceneStudy:
 
         return review
 
+    @staticmethod
+    def after_exit(study_review, *, scene_id, departure, cleared, reaction, ending, minimum_seconds):
+        """Optional silent reaction shot immediately after the distraction leaves."""
+        from fractions import Fraction
+
+        _need(callable(study_review), "missing study review")
+        for value in (scene_id, departure, cleared, reaction, ending):
+            require_text(value, "exit direction")
+        _need(_norm(cleared) != _norm(reaction) and type(minimum_seconds) in (int, float)
+              and 0 < minimum_seconds < float("inf"), "invalid exit beat")
+
+        def review(spec):
+            if type(spec) is not ProductionPackageSpec or len(spec.scenes) < 2:
+                return None
+            lead, tail = spec.scenes[-2:]
+            if (tail.scene_id != scene_id or spec.audio.mode != "SILENCE"
+                    or spec.transitions[-1].kind != "cut" or lead.action != departure or lead.state_s1 != cleared
+                    or tail.state_s0 != cleared or tail.action != reaction or tail.state_s1 != ending
+                    or Fraction(str(tail.duration_seconds)) < Fraction(str(minimum_seconds))):
+                return None
+            notes = study_review(spec)
+            if type(notes) is not dict:
+                return None
+            for shot, cue in ((lead, cleared), (tail, reaction)):
+                deliveries = [s.delivery_notes for s in spec.script if s.scene_id == shot.scene_id]
+                if notes.get(shot.scene_id) != cue or deliveries != [cue]:
+                    return None
+            if any(q.target == f"scene:{scene_id}" and q.criterion == reaction
+                   and q.claim_authority == "HYPOTHESIS" for q in spec.qa_expectations):
+                return notes
+            return None
+
+        return review
+
     def question_across_cut(self, study_review, *, sidecar_sha256):
         """Opt-in brief: one silent question over two shots, then a clean answer.
 
@@ -587,3 +621,25 @@ def direct_scene_at_frame(*, original, readiness, manifest, video_sha256, frame_
         start = end
     _need(found is not None and start == video["frame_count"], "review frame outside timeline")
     return found
+
+
+def direct_exit_runs(present, response):
+    """Return (first absent frame, consecutive response frames, censored) per witnessed exit.
+
+    Supply aligned per-frame bool/None observations within one verified window.
+    Offsets are relative to its start. An unknown edge cannot establish an exit.
+    """
+    _need(type(present) in (tuple, list) and type(response) in (tuple, list)
+          and len(present) == len(response) > 0
+          and all(v is None or type(v) is bool for row in (present, response) for v in row),
+          "invalid exit observations")
+    runs = []
+    for start in range(1, len(present)):
+        if present[start - 1] is not True or present[start] is not False:
+            continue
+        stop = start
+        while stop < len(present) and present[stop] is False and response[stop] is True:
+            stop += 1
+        censored = stop == len(present) or (present[stop] is not True and response[stop] is not False)
+        runs.append((start, stop - start, censored))
+    return tuple(runs)

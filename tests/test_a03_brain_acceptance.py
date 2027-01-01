@@ -1468,3 +1468,127 @@ def test_scene_study_direct_consumer(direct, tmp_path, scene_id, question, actio
     decline = study.preflight(task, baseline=baseline, candidate=wire(body),
                               scene_id=scene_id, critique=lambda spec: None)
     assert decline(actual) is None
+
+
+@pytest.mark.parametrize("setup,distraction,cleared,reaction,ending", [
+    ("Thợ bánh chờ chuông cạnh khay trống", "Một tay nhấc chuông khỏi bàn",
+     "Chuông đã ra khỏi hình, ngón tay còn giơ", "Ngón tay nhấn vào khoảng trống rồi khựng lại sát bàn", "Ngón tay dừng sát mặt bàn"),
+    ("Thủ môn tí hon bằng giấy trước khung thành", "Quả bóng lăn ra ngoài biên phải",
+     "Bóng đã ra khỏi hình, thủ môn còn đứng", "Tay kéo cần cho thủ môn đổ về phía ngược lại", "Thủ môn nằm bên trái"),
+])
+@pytest.mark.parametrize("mode", ["clean", "short", "blend", "reset", "late", "stale", "lead", "note", "qa", "ending", "stalled"])
+def test_after_exit(direct, tmp_path, setup, distraction, cleared, reaction, ending, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from ai_commerce.production_orchestration import direct_local_lifecycle as lane
+    from test_a03_upgrade_v11 import production_spec_payload
+    from test_direct_local_lifecycle import q2_fixture
+
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    question = "Vật đã đi rồi, ai vẫn diễn tiếp?"
+    study = SceneStudy.select(task, lesson="AC5-27.v1", question=question,
+                              fit_reason="Phản ứng muộn là câu trả lời bằng hình")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Giữ người", "Bám vật")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Có thể hụt nhịp nếu cắt lúc vật đi"
+    body["r2"]["critique"][1]["text"] = "Bám vật sẽ mất phản ứng"
+    body["r2"]["select"]["rationale"] = "Giữ tư thế chờ"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tả thực", lighting_direction="Sáng xiên",
+                physics_invariants=["Giữ mặt bàn"], temporal_invariants=["Giữ trục"], creative_freedoms=["Màu nền"])
+    first, tail = plan["scenes"]
+    for shot in (first, tail):
+        shot.update(visual_style="Tả thực", lighting="Sáng xiên", camera=dict(framing="Vừa", lens="50mm", movement="Tĩnh"))
+    first.update(duration_seconds=2, state_s0=setup, action=distraction, state_s1=cleared)
+    tail.update(duration_seconds=0.75, state_s0=cleared, action="Giữ tư thế chờ", state_s1=cleared + ", vẫn chờ")
+    plan["transitions"][0].update(kind="cut", notes="Giữ cùng trục")
+    plan["script"][0]["delivery_notes"] = cleared
+    plan["script"][1]["delivery_notes"] = "Chờ"
+    plan["qa_expectations"][0].update(criterion=cleared, verification_method="Kiểm lúc vật rời", claim_authority="HYPOTHESIS")
+    body["r3"].update(production_spec=plan, hypotheses=["Tư thế chờ đủ rõ"])
+    baseline = wire(body)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    tail.update(action=reaction, state_s1=ending)
+    plan["script"][1]["delivery_notes"] = reaction
+    plan["qa_expectations"].append(dict(check_id="exit", target="scene:s2", criterion=reaction,
+        verification_method="Đếm phản ứng liên tục từ khi vật rời", claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": cleared, "s2": reaction}
+    if mode == "short":
+        tail["duration_seconds"] = 0.5
+    elif mode == "blend":
+        plan["transitions"][0]["kind"] = "dissolve"
+    elif mode == "reset":
+        tail["state_s0"] = setup
+    elif mode == "stalled":
+        first["action"] = "Vật đi được nửa đường rồi dừng lại"
+    elif mode == "ending":
+        tail["state_s1"] = setup
+    elif mode == "late":
+        first["state_s1"] = "Vật vẫn còn một phần trong hình"
+    elif mode == "stale":
+        plan["script"][1]["delivery_notes"] = "Chờ thêm"
+    elif mode == "lead":
+        notes["s1"] = setup
+    elif mode == "note":
+        notes["s2"] = cleared
+    elif mode == "qa":
+        plan["qa_expectations"][-1]["criterion"] = "Đúng màu nền"
+    spec = ProductionPackageSpec.from_dict(plan)
+    plain = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=lambda _: notes)
+    assert plain(spec) == notes
+    review = study.after_exit(plain, scene_id="s2", departure=distraction, cleared=cleared,
+                              reaction=reaction, ending=ending, minimum_seconds=0.75)
+    assert review(spec) == (notes if mode == "clean" else None)
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert loaded == spec
+    report = q2_fixture(owner, key, loaded, setup, mode="EDITORIAL_REVEAL")
+    report["scene_notes"] = notes
+    critic = study.with_q2(review, report=report, objective_mode="EDITORIAL_REVEAL", scene_id="s2")
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        seen.append(scene.scene_id)
+        assert note == notes[scene.scene_id] and lines == (spec.script[scene.order - 1],)
+        if scene.scene_id == "s2":
+            assert seen == ["s1", "s2"] and lines[0].delivery_notes == reaction
+            assert [s["start_frame"] for s in lane.bridge._timeline(loaded, 24)] == [0, 48]
+            raise InputObserved
+        return {"path": str(folder / "unused.png")}
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    with pytest.raises(InputObserved if mode == "clean" else OrchestrationError,
+                       match=None if mode == "clean" else "DIRECT_SCRIPT_REVISE"):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=critic, build_scene=observe)
+    if mode != "clean":
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+
+
+def test_direct_exit_runs():
+    from ai_commerce.creative.brain_aggregate import direct_exit_runs
+
+    p = [True, False, False, False, True, False]
+    assert direct_exit_runs(p, [False, True, True, False, False, True]) == ((1, 2, False), (5, 1, True))
+    assert direct_exit_runs(p, [False, True, False, True, False, True]) == ((1, 1, False), (5, 1, True))
+    assert direct_exit_runs(p, [False, True, None, True, False, False]) == ((1, 1, True), (5, 0, False))
+    assert direct_exit_runs([True, None, False], [False, True, True]) == ()
+    for bad in ([True], [1, False], ["yes", None]):
+        with pytest.raises(CreativeValidationError):
+            direct_exit_runs(bad, [True, False])
