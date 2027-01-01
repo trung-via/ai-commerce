@@ -249,6 +249,27 @@ def direct_a03_r3_records(record, observation_sha256, r2_sha256, parsed_r3):
     return pkg, r3
 
 
+def _matched_result_pair(spec, notes, origin, payoff):
+    """Only for two consecutive silent shots with the same framing and explicit result cues."""
+    if spec.audio.mode != "SILENCE":
+        return False
+    for first, second, cut in zip(spec.scenes, spec.scenes[1:], spec.transitions):
+        if (first.scene_id, second.scene_id) != (origin, payoff):
+            continue
+        if cut.kind != "cut" or first.state_s1 != second.state_s0 or first.camera != second.camera:
+            return False
+        for shot in (first, second):
+            cue = shot.state_s1
+            deliveries = [line.delivery_notes for line in spec.script if line.scene_id == shot.scene_id]
+            if notes.get(shot.scene_id) != cue or deliveries != [cue]:
+                return False
+            if not any(q.target == f"scene:{shot.scene_id}" and q.criterion == cue
+                       and q.claim_authority == "HYPOTHESIS" for q in spec.qa_expectations):
+                return False
+        return True
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class SceneStudy:
     """Optional editorial choice before drafting. Never a source ref or a quality verdict."""
@@ -267,15 +288,21 @@ class SceneStudy:
                    require_text(question, "viewer question"), require_text(fit_reason, "brief fit"))
 
     @staticmethod
-    def with_q2(study_review, *, report, scene_id, objective_mode):
+    def with_q2(study_review, *, report, scene_id, objective_mode, carry_from=None):
         """Bind a study's notes to an authored report for the direct lifecycle.
 
         Keep artistic judgment with the critic. The lifecycle still owns report
         validation, including package and advisory binding, scores and vetoes.
+        carry_from opts into a matched-camera pair. For this template each
+        shot's result doubles as its silent direction and QA hypothesis.
+        Inspect the actual frames separately for occlusion and identity.
         """
         _need(callable(study_review), "missing study review")
         require_text(scene_id, "study scene")
         require_text(objective_mode, "study objective")
+        if carry_from is not None:
+            require_text(carry_from, "origin scene")
+            _need(carry_from != scene_id, "origin must precede payoff")
         frozen = canonical_bytes(json_object(report)) if type(report) is dict else None
 
         def critique(spec):
@@ -290,6 +317,10 @@ class SceneStudy:
                 return None
             notes = study_review(spec)
             if type(notes) is not dict or scene_id not in notes or notes != submitted.get("scene_notes"):
+                return None
+            if carry_from is not None and (
+                carry_from not in refs or not _matched_result_pair(spec, notes, carry_from, scene_id)
+            ):
                 return None
             return submitted
 

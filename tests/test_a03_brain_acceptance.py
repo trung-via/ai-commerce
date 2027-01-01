@@ -1592,3 +1592,158 @@ def test_direct_exit_runs():
     for bad in ([True], [1, False], ["yes", None]):
         with pytest.raises(CreativeValidationError):
             direct_exit_runs(bad, [True, False])
+
+
+@pytest.mark.parametrize("setup,place,anchor,add,both", [
+    ("Hai lỗ trống trên bảng", "Tay cắm chốt đỏ bên trái", "Chốt đỏ đứng trong lỗ trái",
+     "Tay cắm chốt xanh bên phải", "Chốt đỏ bên trái và chốt xanh bên phải cùng hiện rõ"),
+    ("Hai ô trắng trên phiếu", "Tay đóng dấu tròn vào ô trên", "Dấu tròn nằm trong ô trên",
+     "Tay đóng dấu vuông vào ô dưới", "Dấu tròn ở trên và dấu vuông ở dưới cùng hiện rõ"),
+])
+@pytest.mark.parametrize("mode", ["control", "clean", "origin", "payoff", "reset", "blend", "qa", "crop", "swap", "note", "erase",
+                                  "irrelevant", "wrong_end", "misdirect"])
+def test_retained_result(direct, tmp_path, setup, place, anchor, add, both, mode):
+    from copy import deepcopy
+
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from ai_commerce.production_orchestration import direct_local_lifecycle as lane
+    from test_a03_upgrade_v11 import production_spec_payload
+    from test_direct_local_lifecycle import q2_fixture
+
+    owner, key, store, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    question = "Khi làm lần thứ hai, dấu vết lần đầu còn ở đâu?"
+    study = SceneStudy.select(task, lesson="AC5-28.v1", question=question,
+                              fit_reason="Hai kết quả phải kiểm đếm được trong cùng khung")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Theo thao tác", "Chỉ xem thành phẩm")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Cận quá làm mất mốc đầu"
+    body["r2"]["critique"][1]["text"] = "Thiếu động tác tạo kết quả"
+    body["r2"]["select"]["rationale"] = "Ưu tiên xem gần thao tác thứ hai"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tả thực", lighting_direction="Sáng xiên",
+                physics_invariants=["Cố định mặt bàn"], temporal_invariants=["Giữ trục"], creative_freedoms=["Màu nền"])
+    first, tail = plan["scenes"]
+    wide = dict(framing="Thấy cả hai vị trí", lens="50mm", movement="Tĩnh")
+    tight = dict(wide, framing="Chỉ thấy vị trí thứ hai")
+    for shot in (first, tail):
+        shot.update(visual_style="Tả thực", lighting="Sáng xiên", duration_seconds=1.5)
+    first.update(state_s0=setup, action=place, state_s1=anchor, camera=wide)
+    tail.update(state_s0=anchor, action=add, state_s1=both, camera=tight)
+    plan["transitions"][0].update(kind="cut", notes="Giữ trục")
+    plan["script"][0]["delivery_notes"] = anchor
+    plan["script"][1]["delivery_notes"] = "Theo sát tay"
+    plan["qa_expectations"][0].update(criterion=anchor, verification_method="Kiểm vị trí đầu", claim_authority="HYPOTHESIS")
+    body["r3"].update(production_spec=plan, hypotheses=["Cận tay giúp hiểu thao tác"])
+    original = deepcopy(body)
+    baseline = wire(original)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    tail.update(camera=wide)
+    plan["script"][1]["delivery_notes"] = both
+    plan["qa_expectations"].append(dict(check_id="retain", target="scene:s2", criterion=both,
+        verification_method="Theo vị trí đầu suốt động tác sau", claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": anchor, "s2": both}
+    if mode == "reset":
+        tail["state_s0"] = setup
+    elif mode == "blend":
+        plan["transitions"][0]["kind"] = "dissolve"
+    elif mode == "qa":
+        plan["qa_expectations"].pop(0)
+    elif mode == "crop":
+        tail["camera"] = dict(tight, movement="Lia theo tay")
+    elif mode == "swap":
+        tail["action"] = place
+    elif mode == "note":
+        plan["script"][1]["delivery_notes"] = "Bỏ vị trí đầu"
+    elif mode == "erase":
+        tail["state_s1"] = "Chỉ còn vật thứ hai"
+    elif mode == "irrelevant":
+        plan["qa_expectations"][0]["criterion"] = "Kiểm tra cỡ chữ"
+    elif mode == "wrong_end":
+        plan["qa_expectations"][-1]["criterion"] = "Giữ màu nền"
+    elif mode == "misdirect":
+        notes["s1"] = "Theo sát tay"
+
+    def check(candidate):
+        a, b = candidate.scenes
+        # The brief owner still judges the actions and the establishing view.
+        if a.action == place and b.action == add and a.camera.to_dict() == wide:
+            return notes
+        return None
+
+    spec = ProductionPackageSpec.from_dict(plan)
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=check)
+    if mode == "clean":
+        for keep_closeup in (True, False):
+            ablated = deepcopy(body)
+            variant = ablated["r3"]["production_spec"]
+            if keep_closeup:
+                variant["scenes"][1]["camera"] = tight
+            else:
+                variant["script"][1]["delivery_notes"] = "Theo sát tay"
+            with pytest.raises(CreativeValidationError, match="study scene or script unchanged"):
+                study.preflight(task, baseline=baseline, candidate=wire(ablated), scene_id="s2", critique=check)
+    # One accepted answer per isolated task, even in the unmodified control arm.
+    control = mode == "control"
+    if control:
+        body = original
+        spec = ProductionPackageSpec.from_dict(body["r3"]["production_spec"])
+        assert review(spec) is None
+        notes = {"s1": anchor, "s2": "Theo sát tay"}
+
+        def control_review(candidate):
+            return notes if candidate == spec else None
+
+        review = control_review
+
+    accepted = m.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = m.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256
+    assert (study.rationale in package["hypotheses"]) == (not control)
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert loaded == spec
+    report = q2_fixture(owner, key, loaded, setup, mode="ACTION_LED")
+    report["scene_notes"] = notes
+    if mode in ("origin", "payoff"):
+        report["criteria"]["objective_action_or_information_payoff"]["scene_refs"] = ["s2" if mode == "origin" else "s1"]
+    options = dict(report=report, objective_mode="ACTION_LED", scene_id="s2")
+    if mode not in ("payoff", "swap"):
+        assert study.with_q2(review, **options)(loaded) == report
+    critic = study.with_q2(review, carry_from="s1", **options)
+    assert critic(loaded) == (report if mode == "clean" else None)
+    if control:
+        critic = study.with_q2(review, **options)
+    reaches_builder = control or mode == "clean"
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        seen.append(scene.scene_id)
+        assert note == notes[scene.scene_id] and lines == (spec.script[scene.order - 1],)
+        if scene.scene_id == "s2":
+            assert seen == ["s1", "s2"] and lines[0].delivery_notes == notes["s2"]
+            assert scene.camera.to_dict() == (tight if control else wide)
+            assert [s["start_frame"] for s in lane.bridge._timeline(loaded, 24)] == [0, 36]
+            raise InputObserved
+        return {"path": str(folder / "unused.png")}
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    with pytest.raises(InputObserved if reaches_builder else OrchestrationError,
+                       match=None if reaches_builder else "DIRECT_SCRIPT_REVISE"):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=critic, build_scene=observe)
+    if not reaches_builder:
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
