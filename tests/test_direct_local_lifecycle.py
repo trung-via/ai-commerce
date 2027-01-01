@@ -40,6 +40,190 @@ def run(owner, key, assets, grants):
                                           allow_motion=any(Path(v['path']).suffix == '.mp4' for v in assets.values()))
 
 
+@pytest.mark.parametrize("near,bar,far,reverse", [
+    ("cá giấy", "sóng gỗ", "viên mồi", True),
+    ("móc áo", "vách xanh", "quai túi", False),
+])
+@pytest.mark.parametrize("mode", ["clear", "overlay", "missing", "cycle", "flipped", "spoiled", "no_anchor",
+                                  "stale", "camera", "wrong_check", "veto", "unread", "early_wide", "cut"])
+def test_layer_reveal_delivery(direct, tmp_path, near, bar, far, reverse, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, layer_orders, with_layer_reveal
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    question = f"{near} và {far} có ở cùng phía của {bar}?"
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-19.v1", question=question,
+                              fit_reason="Hai vật trông như chạm nhưng cách nhau một lớp")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Nói khoảng cách", "Lộ lớp giữa")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Đưa đáp án quá sớm"
+    body["r2"]["critique"][1]["text"] = "Phải thấy rõ vật nào che vật nào"
+    body["r2"]["select"]["rationale"] = "Cắt sang phản ứng"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tối giản", lighting_direction="Hắt mềm",
+                physics_invariants=["Ba lớp cố định trên đế"], temporal_invariants=["Giữ đúng dấu và thứ tự vật trên đế"],
+                creative_freedoms=["Màu nền"])
+
+    layers = near, bar, far
+    a, b, c = layers[::-1] if reverse else layers
+    angle = "Từ phía đối diện" if reverse else "Từ cùng phía"
+    framing = angle + ", thấy đế và cả ba dấu"
+    intention = f"Cận {bar} che một phần {far}, {near} sát {far} trong hình"
+    action = f"{a} che mép {b}, mép kia của {b} che {c}. Các chân đế đứng yên"
+    criterion = f"{angle}, chỉ rõ hai chỗ đứt nét theo thứ tự gần đến xa {a}, {b}, {c}"
+    for i, (x, y, z) in enumerate((("Ba vật trên đế", intention, "Hai đầu gần trùng hình"),
+                                   ("Người xem", "Nhướn mày", "Mỉm cười"))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=x, action=y, state_s1=z,
+                                lighting="Hắt mềm", visual_style="Tối giản",
+                                camera=dict(framing=("Cận hai đầu", "Cận mặt")[i], lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Sang người xem")
+    plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
+    plan["script"][1]["delivery_notes"] = "Im lặng. Nhướn mày"
+    plan["qa_expectations"][0].update(criterion=intention, target="scene:s1", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Cắt sang phản ứng"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    before = ((bar, far, "CONTOUR"),)
+    after = ((a, b, "CONTOUR"), (b, c, "CONTOUR"))
+    if mode == "overlay":
+        after = (after[0], (b, c, "OVERLAY"))
+    elif mode == "missing":
+        after = after[1:]
+    elif mode == "cycle":
+        after += ((c, a, "CONTOUR"),)
+    elif mode == "flipped":
+        after = ((c, b, "CONTOUR"), (b, a, "CONTOUR"))
+    elif mode == "spoiled":
+        before += ((near, bar, "CONTOUR"),)
+    elif mode == "no_anchor":
+        before = ((near, far, "CONTOUR"),)
+    elif mode == "unread":
+        before += ((near, bar, "UNKNOWN"),)
+    cue = "Im lặng. " + angle + ". " + action
+    notes = {"s1": intention, "s2": criterion}
+
+    second_card = replace(old.scenes[1], state_s0="Ba vật giữ vị trí", action=action,
+        state_s1="Lộ hai khoảng cách", camera=replace(old.scenes[1].camera, framing=framing, lens="35mm"))
+    cut = replace(old.transitions[0], notes=angle + ", giữ dấu tam giác trên đế")
+
+    def critique(spec):
+        return None if mode == "veto" else notes
+
+    guarded = with_layer_reveal(critique, layers=layers, before=before, after=after, reverse=reverse,
+        first_shot=old.scenes[0], second_shot=second_card, cut=cut,
+        first_note="Im lặng. " + intention, second_note=cue,
+        check_id="depth2", criterion=criterion)
+    plan["scenes"][1].update(state_s0="Ba vật giữ vị trí", action=action, state_s1="Lộ hai khoảng cách",
+        camera=dict(framing="Cận mặt" if mode == "camera" else framing, lens="35mm", movement="Tĩnh"))
+    plan["transitions"][0]["notes"] = angle + ", giữ dấu tam giác trên đế"
+    if mode == "early_wide":
+        plan["scenes"][0]["camera"]["framing"] = "Toàn bộ ba chân đế"
+    if mode == "cut":
+        plan["transitions"][0]["notes"] = "Di chuyển vật qua vách"
+    plan["script"][1]["delivery_notes"] = "Đổi chỗ hai vật" if mode == "stale" else cue
+    plan["qa_expectations"].append(dict(check_id="depth2", target="scene:s2",
+        criterion="Chỉ xem một nét" if mode == "wrong_check" else criterion,
+        verification_method="Kiểm vị trí chân đế, hai mép bị che và phía máy",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=guarded)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode == "clear" else None
+    assert review(old) is None and review(current) == expected
+    if expected:
+        assert len(layer_orders(layers, before)) == 3 and layer_orders(layers, after) == ((a, b, c),)
+        from itertools import combinations, permutations, product
+
+        # Independent oracle: one native divider relation at entry, both
+        # adjacent relations in exit camera order. The outer pair is optional.
+        pairs = tuple(permutations(layers, 2))
+        masks = [set(s) for n in range(7) for s in combinations(pairs, n)]
+        valid_in = [{(near, bar)}, {(bar, far)}]
+        valid_in += [s | {(near, far)} for s in valid_in]
+        valid_out = [{(a, b), (b, c)}, {(a, b), (b, c), (a, c)}]
+
+        def edges(mask):
+            return tuple((x, y, "CONTOUR") for x, y in pairs if (x, y) in mask)
+
+        for entry, exit_mask in product(masks, repeat=2):
+            decide = with_layer_reveal(critique, layers=layers, before=edges(entry), after=edges(exit_mask),
+                reverse=reverse, first_shot=old.scenes[0], second_shot=second_card, cut=cut,
+                first_note="Im lặng. " + intention, second_note=cue, check_id="depth2", criterion=criterion)
+            assert (decide(current) == notes) == (entry in valid_in and exit_mask in valid_out)
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert review(loaded) == expected
+    timeline = lane.bridge._timeline(loaded, 24)
+    assert timeline[0]["duration_frames"] == timeline[1]["start_frame"] == 48
+    assert timeline[1]["script_segments"][0]["delivery_notes"] == plan["script"][1]["delivery_notes"]
+    if expected:
+        # Same timing and script with a foreign visual must not inherit this review.
+        other = replace(first, state_s1="Vật đã bị thay")
+        swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
+        assert lane.bridge._timeline(swapped, 24) == timeline
+        assert review(swapped) is None
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        if scene == first:
+            assert note == intention and lines[0].delivery_notes == "Im lặng. " + intention
+            return {"path": str(folder / "unused.png")}
+        assert seen == ["s1", "s2"] and scene == second and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
+def test_layer_order_oracle():
+    from itertools import permutations, product
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, layer_orders
+
+    layers = ("A", "B", "C")
+    pairs = tuple(permutations(layers, 2))
+    for states in product(("CONTOUR", "OVERLAY", "UNKNOWN", None), repeat=6):
+        cues = tuple((a, b, s) for (a, b), s in zip(pairs, states) if s)
+        required = {(a, b) for a, b, s in cues if s == "CONTOUR"}
+        expected = {(a, b, c) for a, b, c in permutations(layers)
+                    if required <= {(a, b), (a, c), (b, c)}}
+        assert set(layer_orders(layers, cues)) == expected
+    for bad in (("B", "B", "CONTOUR"), ("C", "X", "CONTOUR"), ("B", "A", True)):
+        with pytest.raises(CreativeValidationError):
+            layer_orders(layers, (bad,))
+    with pytest.raises(CreativeValidationError):
+        layer_orders(("A", " a ", "C"), ())
+
+
 def rows(owner):
     with sqlite3.connect(owner._state_dir / "production.sqlite") as db:
         return db.execute("SELECT key,state,attempts,witness,dispatched FROM outbox ORDER BY rowid").fetchall()
