@@ -147,6 +147,45 @@ def _parse_selected_spec(raw, r2, identity):
     return spec, r2.developed, _hash(r3), evidence, hypotheses
 
 
+def lead_in_bounds(*, setup, scene_start, earliest, latest):
+    """Bound consecutive setup frames immediately before an uncertain action.
+
+    Supply a single scene in presentation order. Each value describes whether
+    the required context is legible, independently of action timing. None means
+    unknown. Every absolute onset in [earliest, latest] must be plausible.
+    Do not include the action frame or borrow context across the previous cut.
+    Returns frame counts (guaranteed, possible), never an editorial verdict.
+    """
+    _need(type(setup) in (list, tuple)
+          and all(type(n) is int for n in (scene_start, earliest, latest))
+          and 0 <= scene_start <= earliest <= latest < scene_start + len(setup),
+          "invalid lead-in range")
+    guaranteed, possible = len(setup), 0
+    known = maybe = 0
+    for frame, visible in enumerate(setup, scene_start):
+        _need(visible is None or type(visible) is bool, "invalid setup observation")
+        if earliest <= frame <= latest:
+            guaranteed = min(guaranteed, known)
+            possible = max(possible, maybe)
+        known = known + 1 if visible is True else 0
+        maybe = 0 if visible is False else maybe + 1
+    return guaranteed, possible
+
+
+def direct_lead_in(*, original, readiness, manifest, video_sha256, check_id,
+                   fps, setup, scene_start, earliest, latest):
+    """Q4 counterpart of the planned lead-in. Caller checks PTS and labels frames."""
+    scene, offset, _, checks = direct_scene_at_frame(
+        original=original, readiness=readiness, manifest=manifest,
+        video_sha256=video_sha256, frame_index=scene_start)
+    _need(offset == 0 and type(check_id) is str and sum(q.check_id == check_id for q in checks) == 1
+          and type(fps) is int and fps == manifest["video_verification"]["fps"]
+          and type(setup) in (tuple, list)
+          and len(setup) == manifest["scene_timeline"][scene.order - 1]["duration_frames"],
+          "lead-in scene or QA mismatch")
+    return lead_in_bounds(setup=setup, scene_start=scene_start, earliest=earliest, latest=latest)
+
+
 DIRECT_TASK_SCHEMA = "A03DirectTask.v1"
 DIRECT_OBSERVATION_SCHEMA = "A03DirectObservation.v1"
 DIRECT_R2_SCHEMA = "A03DirectR2Readback.v1"
