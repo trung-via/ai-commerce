@@ -1918,6 +1918,30 @@ def _assert_overview_cli_chain(real_tree, selected, path, tail, *, contract_owne
         assert entry["binding"]["candidate_files"][path] == real_tree.files[path]
 
 
+def _assert_a13_fixture_chain(real_tree, selected, path, *, contract_owner=None):
+    """A13's real fixture dependencies are separate from the overview CLI."""
+    tail = "src/ai_commerce/hostops_v3/__init__.py" if contract_owner else path
+    chain = (
+        "tests/test_a13_evidence_pack.py",
+        "tests/test_a08_a03_distribution.py",
+        "tests/test_a06_a03_package_bridge.py",
+        "tests/test_a03_brain_acceptance.py",
+        "src/ai_commerce/wakehub_runtime/runner.py",
+        tail,
+    )
+    mapping = selected["consumer_map"]["a13"]
+    assert chain[0] in mapping["tests"]
+    _assert_import_chain(real_tree.graph[0], chain, closure=mapping["closure"])
+    if contract_owner:
+        assert tail in selected["consumer_map"][contract_owner]["paths"]
+        assert path in selected["consumer_map"][contract_owner]["contracts"]
+    assert path in mapping["closure"]
+    entry = next(e for e in selected["groups"] if e["group"] == "a13")
+    assert entry["selected_profile"] == entry["binding"]["registered_profile"] == "mt01-a13-tests"
+    assert entry["binding"]["argv"] == real_tree.registry["mt01-a13-tests"]
+    assert entry["binding"]["candidate_files"][path] == real_tree.files[path]
+
+
 def test_reviewed_map_contains_exact_real_paths_and_all_current_python_test_families(real_tree):
     declared = [p for g in real_tree.groups for p in (*g.paths, *g.tests, *g.consumers, *g.contracts)]
     assert set(declared) <= real_tree.files.keys()
@@ -2015,8 +2039,9 @@ def test_real_known_component_uses_exact_registered_companion(real_tree, monkeyp
         assert "hostops-personal" in groups  # real reverse consumer of D5 Chrome
         assert "ef02-scope" in groups
         assert overview_cli_owners <= groups
-        assert groups - {expected} <= real_tree.persisted_names | {"ef02-scope"} | overview_cli_owners
-        assert not {"foundation", "a02", "a13", "ef01", "ef02", "hostops-v3", "mt01"} & groups
+        assert groups - {expected} <= real_tree.persisted_names | {"ef02-scope", "a13"} | overview_cli_owners
+        assert "a13" in groups
+        assert not {"foundation", "a02", "ef01", "ef02", "hostops-v3", "mt01"} & groups
         scope_map = selected["consumer_map"]["ef02-scope"]
         scope_chain = (
             "tests/test_ef02_scope_main_integration.py",
@@ -2033,6 +2058,7 @@ def test_real_known_component_uses_exact_registered_companion(real_tree, monkeyp
         _assert_overview_cli_chain(
             real_tree, selected, path, ("src/ai_commerce/hostops_v3/personal.py", path),
         )
+        _assert_a13_fixture_chain(real_tree, selected, path)
     else:
         assert groups - {expected} <= real_tree.persisted_names
     for entry in selected["groups"]:
@@ -2157,6 +2183,36 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     method_binding = next(e["binding"] for e in selected["groups"] if e["group"] == method.name)
     assert set(method.tests) <= set(method_binding["argv"])
 
+    # Direct lifecycle registers the actual M05-consuming orchestrator.
+    orchestrator = "src/ai_commerce/production_orchestration/orchestrator.py"
+    _assert_import_chain(real_tree.graph[0], [orchestrator, path])
+    direct = next(g for g in real_tree.groups if g.name == "direct-local-lifecycle")
+    assert direct.name in real_tree.persisted_names and orchestrator in direct.consumers
+    assert orchestrator in selected["affected_paths"]
+    direct_binding = next(e["binding"] for e in selected["groups"] if e["group"] == direct.name)
+    assert direct_binding["candidate_files"][path] == real_tree.files[path]
+    flow = next(g for g in real_tree.groups if g.name == "flow-production-plan")
+    flow_source = "src/ai_commerce/media/flow_inputs.py"
+    opp_init = "src/ai_commerce/opportunity/__init__.py"
+    tail = [path] if path == producer else [bridge_init, path]
+    _assert_import_chain(real_tree.graph[0], [flow_source, opp_init, *tail])
+    assert flow.name in real_tree.persisted_names and flow_source in flow.paths
+    if not v21 or path == producer:
+        assert flow_source in selected["affected_paths"]
+        flow_binding = next(e["binding"] for e in selected["groups"] if e["group"] == flow.name)
+        assert flow_binding["candidate_files"][path] == real_tree.files[path]
+    else:
+        assert flow.name not in selected["selected_groups"]
+    if not v21:
+        scene = next(g for g in real_tree.groups if g.name == "scene-dub")
+        scene_test = "tests/test_scene_dub_consumer.py"
+        _assert_import_chain(real_tree.graph[0], [scene_test, opp_init, *tail])
+        assert scene.name in real_tree.persisted_names and scene_test in scene.tests
+        scene_binding = next(e["binding"] for e in selected["groups"] if e["group"] == scene.name)
+        assert scene_binding["candidate_files"][path] == real_tree.files[path]
+    else:
+        assert "scene-dub" not in selected["selected_groups"]
+
     if v21:
         # V2.1 bounds imports to two edges. The schema reaches the A03
         # registration via briefs.py before it reaches any A03 source or test.
@@ -2188,7 +2244,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         assert wakehub_runner in selected["affected_paths"]
         expected_v21 = {
             "a03", "a10", "cli", "observability", "production-orchestration",
-            "onebrain-journey-index", "onebrain-method-snapshot",
+            "onebrain-journey-index", "onebrain-method-snapshot", "direct-local-lifecycle",
             "training-native-admission", "wakehub-cdp-native", "wakehub-runtime",
         } | production_consumers | runner_consumers | real01_cli_owners
         if path == producer:
@@ -2207,7 +2263,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
             expected_v21.update({
                 "a04", "a10-m02", "a18-1", "a18-2", "a18-3", "b0-1",
                 "b3-portfolio", "ef02-wake", "hostops-ef02-attempt-reconcile",
-                "hostops-personal",
+                "hostops-personal", "flow-production-plan",
             })
         else:
             # V2.1's two-edge bound stops before remote/cdp_doorbell.py (depth 3
@@ -2297,7 +2353,8 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     assert owner_local in next(g for g in groups if g.name == "training-objective-grader").consumers
     assert {publication, owner_local} <= set(selected["affected_paths"])
     expected.update(runner_consumers | real01_cli_owners | {"training-publication", "training-objective-grader",
-                                                           "onebrain-journey-index", "onebrain-method-snapshot"})
+                                                           "onebrain-journey-index", "onebrain-method-snapshot",
+                                                            "direct-local-lifecycle", "flow-production-plan", "scene-dub"})
     assert set(selected["selected_groups"]) == expected
     assert selected["reason_codes"] == []
     # Creative's production import and CLI smoke still reach the bridge
@@ -3411,9 +3468,31 @@ def test_a13_mapping_and_registry_are_exact_and_do_not_waive_future_coverage(rea
     assert "A13.affiliate-release" in a13.acs
     selected = real_plan(real_tree, monkeypatch, "tests/test_a13_evidence_pack.py",
                          registry=current, acs=("A13.affiliate-release",))
-    assert not selected["fallback"]
-    assert selected["selected_groups"] == ["a13"]
-    assert selected["groups"][0]["selected_profile"] == "mt01-a13-tests"
+    # Static registry alone cannot prove the newly persisted fixture companions.
+    assert selected["fallback"]
+    assert selected["reason_codes"] == ["REGISTERED_ARGV_ONLY_COMPANION_REGISTRATION_REQUIRED"]
+    path = "tests/test_a13_evidence_pack.py"
+    persisted = real_plan(real_tree, monkeypatch, path, acs=("A13.affiliate-release",))
+    assert not persisted["fallback"]
+    assert persisted["selected_groups"] == ["a13", "direct-local-lifecycle", "scene-dub"]
+    direct_test = "tests/test_direct_local_lifecycle.py"
+    scene_test = "tests/test_scene_dub_consumer.py"
+    _assert_import_chain(real_tree.graph[0], [direct_test, path])
+    _assert_import_chain(real_tree.graph[0], [scene_test, direct_test, path])
+    assert {"direct-local-lifecycle", "scene-dub"} <= real_tree.persisted_names
+    for entry in persisted["groups"]:
+        profile = f"mt01-{entry['group']}-tests"
+        assert entry["selected_profile"] == entry["binding"]["registered_profile"] == profile
+        assert entry["binding"]["argv"] == real_tree.registry[profile]
+        assert entry["binding"]["candidate_files"][path] == real_tree.files[path]
+    from ai_commerce.engineering.impact_v21 import select_impact
+    bounded = select_impact(root=ROOT, changed_paths=[path], groups=real_tree.groups, base_sha=real_tree.sha)
+    assert bounded.runnable and not bounded.missing_mapping
+    assert bounded.selected_groups == ("a13", "direct-local-lifecycle")
+    assert bounded.selected_tests == tuple(sorted((*a13.tests, direct_test)))
+    future = select_impact(root=ROOT, changed_paths=["tests/test_a13_future_unmapped.py"],
+                           groups=real_tree.groups, base_sha=real_tree.sha)
+    assert not future.runnable and future.mode == "HOLD_MAPPING"
     unknown = real_plan(real_tree, monkeypatch, "tests/test_a13_future_unmapped.py",
                         registry=current, acs=("A13.affiliate-release",))
     assert unknown["fallback"]
@@ -3429,6 +3508,107 @@ def pr_ci_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def actual_pr_merge_basis(tmp_path):
+    """A real Git merge commit whose event base was formerly main."""
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(tmp_path), *args], stderr=subprocess.PIPE).decode().strip()
+    git("init", "-q")
+    git("config", "user.name", "MT01 basis test")
+    git("config", "user.email", "mt01-basis@example.invalid")
+    (tmp_path / "base.txt").write_text("event base")
+    git("add", ".");git("commit", "-qm", "event base")
+    event_base = git("rev-parse", "HEAD")
+    (tmp_path / "main.txt").write_text("main advance")
+    git("add", ".");git("commit", "-qm", "main advance")
+    tested_base = git("rev-parse", "HEAD")
+    git("checkout", "--detach", event_base)
+    (tmp_path / "pr.txt").write_text("candidate change")
+    git("add", ".");git("commit", "-qm", "PR head")
+    event_head = git("rev-parse", "HEAD")
+    git("checkout", "--detach", tested_base)
+    git("merge", "--no-ff", "-m", "synthetic pull merge", event_head)
+    merge = git("rev-parse", "HEAD")
+    context = dict(event="pull_request", checkout_sha=merge, ref="refs/pull/42/merge",
+                   pr_number="42", event_head=event_head, event_base=event_base)
+    return git, context, tested_base
+
+
+def test_mt01_pr_basis_equal_and_forward_stale_event(actual_pr_merge_basis, tmp_path, pr_ci_module):
+    git, context, tested_base = actual_pr_merge_basis
+    assert pr_ci_module.resolve_pr_tested_base(tmp_path, **context) == tested_base
+    assert pr_ci_module.resolve_pr_tested_base(
+        tmp_path, **{**context, "event_base":tested_base}) == tested_base
+    assert pr_ci_module.changed_paths(tmp_path, tested_base)[0] == {"pr.txt"}
+    assert pr_ci_module.changed_paths(tmp_path, context["event_base"])[0] == {"main.txt","pr.txt"}
+
+
+@pytest.mark.parametrize(("field","value","reason"), [
+    ("event","push","EVENT_INVALID"),("ref","refs/heads/main","EVENT_INVALID"),
+    ("ref","refs/pull/43/merge","EVENT_INVALID"),("pr_number","042","EVENT_INVALID"),
+    ("checkout_sha","0"*40,"CHECKOUT_MISMATCH"),("event_head","0"*40,"PARENTS_INVALID"),
+    ("event_base","0"*40,"BASE_NOT_FORWARD"),
+])
+def test_mt01_pr_basis_rejects_wrong_context(actual_pr_merge_basis, tmp_path, pr_ci_module, field, value, reason):
+    _, context, _ = actual_pr_merge_basis
+    with pytest.raises(ValueError, match=reason):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context, field:value})
+
+
+def test_mt01_pr_basis_rejects_nonancestor_and_wrong_parent_count_or_order(
+        actual_pr_merge_basis, tmp_path, pr_ci_module):
+    git, context, tested_base = actual_pr_merge_basis
+    with pytest.raises(ValueError, match="BASE_NOT_FORWARD"):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context, "event_base":context["event_head"]})
+    tree = git("rev-parse", "HEAD^{tree}")
+    reversed_merge = git("commit-tree", tree, "-p", context["event_head"], "-p", tested_base,
+                         "-m", "reversed parents")
+    git("checkout", "--detach", reversed_merge)
+    with pytest.raises(ValueError, match="PARENTS_INVALID"):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context,"checkout_sha":reversed_merge})
+    git("checkout", "--detach", tested_base)
+    with pytest.raises(ValueError, match="PARENTS_INVALID"):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context,"checkout_sha":tested_base})
+    octopus = git("commit-tree", tree, "-p", tested_base, "-p", context["event_head"],
+                  "-p", context["event_base"], "-m", "three parents")
+    git("checkout", "--detach", octopus)
+    with pytest.raises(ValueError, match="PARENTS_INVALID"):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context,"checkout_sha":octopus})
+
+
+def test_mt01_pr_basis_one_output_and_fail_closed(actual_pr_merge_basis, tmp_path, monkeypatch,
+                                                  pr_ci_module, capsys):
+    _, context, tested_base = actual_pr_merge_basis
+    out = tmp_path / "github-output"
+    monkeypatch.setattr(pr_ci_module,"ROOT",tmp_path)
+    for key,value in (("GITHUB_EVENT_NAME",context["event"]),("GITHUB_SHA",context["checkout_sha"]),
+                      ("GITHUB_REF",context["ref"]),("MT01_CI_PR_NUMBER",context["pr_number"]),
+                      ("MT01_CI_PR_HEAD_SHA",context["event_head"]),
+                      ("MT01_CI_EVENT_BASE_SHA",context["event_base"]),("GITHUB_OUTPUT",str(out))):
+        monkeypatch.setenv(key,value)
+    assert pr_ci_module.write_pr_tested_base()==0
+    assert out.read_text()=="tested_base_sha="+tested_base+"\n"
+    assert "MT01_PR_EVENT_BASE_STALE=true" in capsys.readouterr().out
+    monkeypatch.setenv("GITHUB_REF","refs/heads/main")
+    assert pr_ci_module.write_pr_tested_base()==3
+    assert out.read_text()=="tested_base_sha="+tested_base+"\n"
+    monkeypatch.setenv("GITHUB_REF",context["ref"])
+    monkeypatch.delenv("GITHUB_OUTPUT")
+    assert pr_ci_module.write_pr_tested_base()==3
+
+
+def test_mt01_pr_basis_workflow_uses_one_output_and_preserves_push():
+    workflow=(ROOT/".github/workflows/ef02-tests.yml").read_text(encoding="utf-8")
+    assert workflow.count("id: basis")==1
+    assert "if: github.event_name == 'pull_request' && steps.ef02_proof.outputs.verified != 'true' && steps.reuse.outputs.skip_pytest != 'true'" in workflow
+    assert workflow.count("MT01_CI_BASE_SHA: ${{ steps.basis.outputs.tested_base_sha }}")==2
+    assert workflow.count('--base "${{ steps.basis.outputs.tested_base_sha }}"')==1
+    assert workflow.count("github.event.pull_request.base.sha")==1
+    assert "MT01_CI_EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}" in workflow
+    assert "MT01_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}" not in workflow
 
 
 @pytest.fixture
@@ -4153,11 +4333,19 @@ def test_pr_ci_real_a12_component_can_select_narrow_test_files(pr_ci_module, rea
     assert v21.reason_codes == ("SCOPED_CONSUMER_CLOSURE",)
     assert v21.missing_mapping == ()
     expected_v21_groups = (
-        "a12", "a13", "a14-e04", "a16", "b4-feed-readiness", "cli", "observability",
-        "real01-a08-assisted", "real01-m6-audio-srt", "real01-package-bridge",
+        "a03-brain-aggregate", "a12", "a13", "a14-e04", "a16", "b4-feed-readiness",
+        "cli", "direct-local-lifecycle", "observability", "production-orchestration",
+        "real01-a08-assisted", "real01-m6-audio-srt", "real01-package-bridge", "wakehub-runtime",
     )
     assert v21.selected_groups == expected_v21_groups
     by_name = {group.name: group for group in real_tree.groups}
+    orchestrator = "src/ai_commerce/production_orchestration/orchestrator.py"
+    _assert_import_chain(real_tree.graph[0], [orchestrator, "src/ai_commerce/product/__init__.py", target])
+    assert orchestrator in v21.affected_paths
+    assert orchestrator in by_name["production-orchestration"].paths
+    for name in ("a03-brain-aggregate", "direct-local-lifecycle", "wakehub-runtime"):
+        assert name in real_tree.persisted_names
+        assert orchestrator in by_name[name].consumers
     # HOV-01 explicitly registers the shared CLI; this is not arbitrary
     # test-only fanout. Keep the exact narrow owner set and profile checks.
     assert "src/ai_commerce/cli.py" in v21.affected_paths
@@ -4423,12 +4611,12 @@ def test_hostops_v3_script_and_schema_change_select_registered_group(real_tree, 
         # EF02 WakeHub, EF02 Scope, and the CLI/A03-A12 overview chain are
         # approved static owners in the current reverse consumer closure.
         # Preserve all registered consumers instead of dropping required coverage.
-        assert {"ef02-scope", "ef02-wake"} | overview_cli_owners <= owners
+        assert {"ef02-scope", "ef02-wake", "a13"} | overview_cli_owners <= owners
         assert owners - {"hostops-v3"} <= (
-            real_tree.persisted_names | {"ef02-wake", "ef02-scope"} | overview_cli_owners
+            real_tree.persisted_names | {"ef02-wake", "ef02-scope", "a13"} | overview_cli_owners
         )
         assert not {
-            "foundation", "a02", "a13", "ef01", "ef02", "hostops-v1", "hostops-v2", "mt01",
+            "foundation", "a02", "ef01", "ef02", "hostops-v1", "hostops-v2", "mt01",
         } & owners
         scope_map = selected["consumer_map"]["ef02-scope"]
         scope_chain = (
@@ -4446,6 +4634,7 @@ def test_hostops_v3_script_and_schema_change_select_registered_group(real_tree, 
             real_tree, selected, path, ("src/ai_commerce/hostops_v3/__init__.py",),
             contract_owner="hostops-v3",
         )
+        _assert_a13_fixture_chain(real_tree, selected, path, contract_owner="hostops-v3")
         assert any(entry["selected_profile"] == "mt01-hostops-v3-tests"
                    for entry in selected["groups"])
         for entry in selected["groups"]:
@@ -4469,12 +4658,12 @@ def test_hostops_v4_plan_requires_both_hostops_and_mt01_owner_tests(real_tree, m
     # HostOps V4 reaches EF02 WakeHub, EF02 Scope, and the CLI/A03-A12 overview
     # chain via the approved dependency graph. Only allow these exact statically
     # reviewed supplemental owners.
-    assert {"ef02-scope", "ef02-wake"} | overview_cli_owners <= actual
+    assert {"ef02-scope", "ef02-wake", "a13"} | overview_cli_owners <= actual
     assert actual - required <= (
-        real_tree.persisted_names | {"ef02-wake", "ef02-scope"} | overview_cli_owners
+        real_tree.persisted_names | {"ef02-wake", "ef02-scope", "a13"} | overview_cli_owners
     )
     assert not {
-        "foundation", "a02", "a13", "ef01", "ef02", "hostops-v1", "hostops-v2",
+        "foundation", "a02", "ef01", "ef02", "hostops-v1", "hostops-v2",
     } & actual
     scope_map = selected["consumer_map"]["ef02-scope"]
     scope_chain = (
@@ -4492,6 +4681,7 @@ def test_hostops_v4_plan_requires_both_hostops_and_mt01_owner_tests(real_tree, m
         real_tree, selected, changed, ("src/ai_commerce/hostops_v3/__init__.py",),
         contract_owner="hostops-v3",
     )
+    _assert_a13_fixture_chain(real_tree, selected, changed, contract_owner="hostops-v3")
     bindings = {entry["group"]: entry for entry in selected["groups"]}
     for group in actual:
         expected = real_tree.registry["mt01-" + group + "-tests"]

@@ -133,6 +133,68 @@ def pytest_command(files: tuple[str, ...], workers: int) -> tuple[str, ...]:
             *(("-n", str(workers), "--dist", "load") if workers else ()))
 
 
+def resolve_pr_tested_base(root: Path, *, event: str, checkout_sha: str,
+                           ref: str, pr_number: str, event_head: str,
+                           event_base: str) -> str:
+    """Prove the immutable tested merge basis, not the mutable live main ref.
+
+    GitHub may emit a stale event base while the synthetic merge commit checked
+    out for that event has a newer first parent. The second parent must still
+    be the exact event PR head. Only a forward base advance is admissible.
+    The protected merge gate independently verifies artifact identity, exact
+    changed paths and owner/consumer coverage; this merely fixes the producer.
+    """
+    if (event != "pull_request" or not re.fullmatch(r"[1-9][0-9]*", pr_number)
+            or ref != f"refs/pull/{pr_number}/merge"
+            or any(not SHA.fullmatch(v) for v in (checkout_sha, event_head, event_base))):
+        raise ValueError("MT01_PR_BASIS_EVENT_INVALID")
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(root), *args], stderr=subprocess.DEVNULL,
+            timeout=20).decode("ascii").strip()
+    head = git("rev-parse", "HEAD")
+    if head != checkout_sha:
+        raise ValueError("MT01_PR_BASIS_CHECKOUT_MISMATCH")
+    parents = git("rev-list", "--parents", "-n", "1", head).split()
+    if (len(parents) != 3 or parents[0] != head
+            or any(not SHA.fullmatch(v) for v in parents)
+            or parents[2] != event_head or parents[1] == event_head):
+        raise ValueError("MT01_PR_BASIS_PARENTS_INVALID")
+    tested_base = parents[1]
+    if event_base != tested_base:
+        check = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", event_base, tested_base],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        if check.returncode != 0:
+            raise ValueError("MT01_PR_BASIS_BASE_NOT_FORWARD")
+    return tested_base
+
+
+def write_pr_tested_base() -> int:
+    """Resolve exactly once for the PR workflow; never query mutable GitHub refs."""
+    try:
+        event_base = os.getenv("MT01_CI_EVENT_BASE_SHA", "")
+        tested_base = resolve_pr_tested_base(
+            ROOT, event=os.getenv("GITHUB_EVENT_NAME", ""),
+            checkout_sha=os.getenv("GITHUB_SHA", ""), ref=os.getenv("GITHUB_REF", ""),
+            pr_number=os.getenv("MT01_CI_PR_NUMBER", ""),
+            event_head=os.getenv("MT01_CI_PR_HEAD_SHA", ""), event_base=event_base)
+        output = os.getenv("GITHUB_OUTPUT")
+        if not output:
+            raise ValueError("MT01_PR_BASIS_OUTPUT_MISSING")
+        with open(output, "a", encoding="utf-8") as f:
+            f.write("tested_base_sha=" + tested_base + "\n")
+    except (OSError, ValueError, UnicodeError, subprocess.CalledProcessError,
+            subprocess.TimeoutExpired) as exc:
+        print("MT01_V21_STATUS=HOLD_PROOF", flush=True)
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("MT01_") else type(exc).__name__
+        print("MT01_V21_REASON=PR_BASIS_" + reason, flush=True)
+        return 3
+    print("MT01_PR_TESTED_BASE_SHA=" + tested_base, flush=True)
+    print("MT01_PR_EVENT_BASE_STALE=" + str(event_base != tested_base).lower(), flush=True)
+    return 0
+
+
 def changed_paths(root: Path, base: str) -> tuple[set[str], bool]:
     """Get both source and destination paths on rename, including deletions."""
     if not SHA.fullmatch(base):
@@ -687,6 +749,7 @@ def _execute_v21(plan: dict, plan_bytes: bytes) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(
+        write_pr_tested_base() if sys.argv[1:] == ["--resolve-pr-tested-base"] else
         postmerge_preflight() if sys.argv[1:] == ["--reuse-preflight"] else
         fast_contract_preflight() if sys.argv[1:] == ["--fast-contract-preflight"] else
         main()
