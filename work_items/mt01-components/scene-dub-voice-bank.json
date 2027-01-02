@@ -1,0 +1,18 @@
+{
+  "schema_version": "MT01ComponentOwner.v1",
+  "component": "scene-dub-voice-bank",
+  "sources": [
+    "src/ai_commerce/scene_dub/voice_bank.py"
+  ],
+  "tests": [
+    "tests/test_scene_dub_voice_bank.py"
+  ],
+  "acs": [
+    "SCENEDUB.voice-bank-preview"
+  ],
+  "consumers": [
+    "src/ai_commerce/scene_dub/voice_jobs.py",
+    "src/ai_commerce/scene_dub/consumer.py"
+  ],
+  "contracts": []
+}
