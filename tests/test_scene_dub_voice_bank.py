@@ -3,7 +3,7 @@ import copy
 from io import BytesIO
 import json
 from pathlib import Path
-from types import SimpleNamespace
+from types import SimpleNamespace, MappingProxyType
 from hashlib import sha256
 import struct
 import wave
@@ -267,7 +267,7 @@ def mock_native(tmp_path,monkeypatch):
     """Mock the *effect boundary* only; no SDK engine/real voice/real inference."""
     root,p,m,sel,i=native_selected(tmp_path);calls=[];profile={"speaker_emb":object(),"codes":object()}
     def decode(raw):
-        assert raw==p.read_bytes();bank.validate_profile(raw);calls.append(("decode",));return profile
+        assert raw==p.read_bytes();bank.validate_profile(raw);calls.append(("decode",bank.digest(raw)));return profile
     monkeypatch.setattr("ai_commerce.scene_dub.voice_jobs.decode_profile",decode)
     class Backend:
         def infer_stream(self,text,**kw):
@@ -307,10 +307,83 @@ def test_native_explicit_local_producer_only_stock_cache_and_receipt(tmp_path,mo
     assert producer.session.voice=="stock-not-mutated"
     assert rr[0]["delivery_applied"]==bank.BANK_NATIVE_MODE and rr[0]["schema"]==bank.BANK_RECEIPT_SCHEMA
     assert "profile_relative_path" not in _json(rr[0]).decode() and "synthetic-profile" not in _json(rr[0]).decode()
-    assert calls[0]==("decode",) and calls[1][0]=="bank" and len(calls)==2
+    assert calls[0]==("decode",bank.digest(p.read_bytes())) and calls[1][0]=="bank" and len(calls)==2
     generate_jobs([b,a],tmp_path/"cache",tmp_path/"mixed",producer,i)
     assert len(calls)==3 and calls[-1]==("stock","Mai Anh",a["text"])
     assert validate_receipt(b,tmp_path/"mixed"/b["wav"],rr[0],i)==rr[0]
     tampered=copy.deepcopy(rr[0]);tampered["delivery_applied"]="bank_fixture_only"
     with pytest.raises(ValueError,match="VOICE_RECEIPT_MISMATCH"):
         validate_receipt(b,tmp_path/"mixed"/b["wav"],tampered,i)
+
+
+def reseal(public):
+    public["selection_sha256"]=bank.digest(bank.canonical({k:v for k,v in public.items() if k!="selection_sha256"}))
+    return bank.canonical(public)
+
+
+def test_local_selection_factory_and_exact_snapshot_contract(tmp_path):
+    root,p,m,sel,i=native_selected(tmp_path)
+    raw=sel.resolve(VOICE); public=sel.public
+    public["profiles"][VOICE]["profile_bytes"]+=1; sealed=reseal(public)
+    # Reproduces the old synthetic 450-vs-451 byte constructor bypass.
+    with pytest.raises(ValueError,match="SELECTION_FACTORY_REQUIRED"):
+        bank.LocalSelection(sealed,MappingProxyType({VOICE:raw}))
+    forged=object.__new__(bank.LocalSelection)
+    object.__setattr__(forged,"_public_bytes",sealed)
+    object.__setattr__(forged,"_profile_bytes",MappingProxyType({VOICE:raw}))
+    with pytest.raises(ValueError,match="SELECTION_FACTORY_REQUIRED"):_=forged.public
+    with pytest.raises(ValueError,match="SELECTION_FACTORY_REQUIRED"):forged.resolve(VOICE)
+    # Defense in depth against accidentally corrupted in-process snapshots;
+    # object.__setattr__ intentionally bypasses frozen for these synthetic tests.
+    original_public=bank.canonical(sel.public)
+    object.__setattr__(sel,"_public_bytes",sealed)
+    with pytest.raises(ValueError,match="PROFILE_SIZE_MISMATCH"):sel.resolve(VOICE)
+    object.__setattr__(sel,"_public_bytes",original_public)
+    for values,reason in (({VOICE:bytearray(raw)},"PROFILE_BYTES_TYPE"),
+                          ({VOICE:raw[:-1]},"PROFILE_SIZE_MISMATCH"),
+                          ({VOICE:bytes([raw[0]^1])+raw[1:]},"PROFILE_HASH_MISMATCH"),
+                          ({VOICE:raw,"bank_extra":raw},"PRIVATE_SELECTION_MISMATCH")):
+        object.__setattr__(sel,"_profile_bytes",MappingProxyType(values))
+        with pytest.raises(ValueError,match=reason):sel.resolve(VOICE)
+    object.__setattr__(sel,"_profile_bytes",MappingProxyType({VOICE:raw}))
+    assert sel.resolve(VOICE)==raw
+    # Factory still verifies the actual manifest bytes and profile length.
+    bad_manifest=bank._decode(m.read_bytes());bad_manifest["profiles"][VOICE]["profile_bytes"]+=1
+    m.write_bytes(bank.canonical(bad_manifest))
+    with pytest.raises(ValueError,match="PROFILE_HASH_MISMATCH"):
+        bank.select_local(root,"manifest.json",bank.digest(m.read_bytes()),[VOICE],i)
+
+
+def test_native_warm_decoded_cache_never_bypasses_exact_selection(tmp_path,monkeypatch):
+    root,p,m,sel,i,producer,calls=mock_native(tmp_path,monkeypatch)
+    b=job(); original=p.read_bytes()
+    returned=producer.validate_bank_job(b,i)
+    assert calls==[("decode",bank.digest(original))]
+    original_codes=returned["codes"]
+    returned["codes"]=object()
+    assert producer.validate_bank_job(b,i)["codes"] is original_codes
+    assert len(calls)==1
+    # A legitimate later selection for the same voice ID has different bytes.
+    changed=profile_zip(codes=npy("<i8",(2,16),struct.pack("<32q",*([321]*32))))
+    assert changed!=original;p.write_bytes(changed)
+    m=manifest(root,p,model_revision=i["model_revision"],codec_revision=i["codec_revision"])
+    second=bank.select_local(root,"manifest.json",bank.digest(m.read_bytes()),[VOICE],i)
+    i2={**i,bank.PUBLIC_KEY:second.public};producer.identity=i2;producer._bank_selection=second
+    producer.validate_bank_job(b,i2)
+    assert calls==[("decode",bank.digest(original)),("decode",bank.digest(changed))]
+    assert len(producer._bank_profiles)==2 and cache_key(b,i2)!=cache_key(b,i)
+    stock=job("stock_mai_anh");assert cache_key(stock,i2)==cache_key(stock,i)
+    # Even the warm decode cannot accept a resealed incorrect public length.
+    bad=second.public;bad["profiles"][VOICE]["profile_bytes"]+=1
+    object.__setattr__(second,"_public_bytes",reseal(bad))
+    i3={**i2,bank.PUBLIC_KEY:second.public};producer.identity=i3
+    with pytest.raises(ValueError,match="PROFILE_SIZE_MISMATCH"):
+        generate_jobs([b],tmp_path/"no-cache",tmp_path/"no-out",producer,i3)
+    assert len(calls)==2 and not (tmp_path/"no-cache").exists() and not (tmp_path/"no-out").exists()
+    forged=object.__new__(bank.LocalSelection)
+    object.__setattr__(forged,"_public_bytes",bank.canonical(i2[bank.PUBLIC_KEY]))
+    object.__setattr__(forged,"_profile_bytes",MappingProxyType({VOICE:changed}))
+    producer._bank_selection=forged;producer.identity=i2
+    with pytest.raises(ValueError,match="SELECTION_FACTORY_REQUIRED"):
+        generate_jobs([b],tmp_path/"no-cache-2",tmp_path/"no-out-2",producer,i2)
+    assert len(calls)==2 and not (tmp_path/"no-cache-2").exists() and not (tmp_path/"no-out-2").exists()

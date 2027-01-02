@@ -147,19 +147,41 @@ def _immutable_profile_bytes(root, row):
     return payload
 
 
-@dataclass(frozen=True)
+# API provenance prevents accidental construction outside select_local. It is
+# not a security boundary against arbitrary code executing inside this process.
+_SELECTION_FACTORY_PROOF = object()
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class LocalSelection:
     _public_bytes: bytes
     _profile_bytes: MappingProxyType = field(repr=False)
+    _factory_proof: object = field(repr=False, compare=False)
+
+    def __init__(self, *_args, **_kwargs):
+        raise ValueError("VOICE_BANK_SELECTION_FACTORY_REQUIRED")
+
+    def _require_factory(self):
+        require(getattr(self, "_factory_proof", None) is _SELECTION_FACTORY_PROOF,
+                "VOICE_BANK_SELECTION_FACTORY_REQUIRED")
 
     @property
     def public(self):
+        self._require_factory()
+        require(type(self._public_bytes) is bytes, "VOICE_BANK_PUBLIC_INVALID")
         return _decode(self._public_bytes)
 
     def resolve(self, voice_id):
-        require(voice_id in self._profile_bytes, "VOICE_BANK_ID_NOT_SELECTED")
-        data = self._profile_bytes[voice_id]
-        require(digest(data) == self.public["profiles"][voice_id]["profile_sha256"], "VOICE_BANK_PROFILE_HASH_MISMATCH")
+        profiles = self.public["profiles"]
+        require(type(self._profile_bytes) is MappingProxyType and type(profiles) is dict
+                and self._profile_bytes.keys() == profiles.keys(), "VOICE_BANK_PRIVATE_SELECTION_MISMATCH")
+        require(type(voice_id) is str and voice_id in profiles, "VOICE_BANK_ID_NOT_SELECTED")
+        data, row = self._profile_bytes[voice_id], profiles[voice_id]
+        require(type(data) is bytes, "VOICE_BANK_PROFILE_BYTES_TYPE")
+        require(type(row.get("profile_bytes")) is int and 0 < len(data) == row["profile_bytes"] <= MAX_PRIVATE_PROFILE,
+                "VOICE_BANK_PROFILE_SIZE_MISMATCH")
+        require(_hash(row.get("profile_sha256")) and digest(data) == row["profile_sha256"],
+                "VOICE_BANK_PROFILE_HASH_MISMATCH")
         return data
 
 
@@ -199,7 +221,12 @@ def select_local(root, manifest_relative, expected_manifest_sha256, selected_voi
               "profiles": public_profiles, "identity_claim": "NONE", "emotion_claim": "NONE"}
     public["selection_sha256"] = digest(canonical(public))
     validate_public(public, identity)
-    return LocalSelection(canonical(public), MappingProxyType(dict(snapshots)))
+    # Only this verified factory can construct the normal public API object.
+    selection = object.__new__(LocalSelection)
+    object.__setattr__(selection, "_public_bytes", canonical(public))
+    object.__setattr__(selection, "_profile_bytes", MappingProxyType(dict(snapshots)))
+    object.__setattr__(selection, "_factory_proof", _SELECTION_FACTORY_PROOF)
+    return selection
 
 
 def validate_public(public, identity):

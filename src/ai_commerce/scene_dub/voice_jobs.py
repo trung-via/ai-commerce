@@ -307,10 +307,19 @@ class LocalVieNeuProducer:
         validate_native_identity(identity)
         if self._bank_selection.public != identity[PUBLIC_KEY]:
             raise ValueError("VOICE_BANK_PRIVATE_SELECTION_MISMATCH")
-        voice = request_for(job, identity)["voice_id"]
-        if voice not in self._bank_profiles:
-            self._bank_profiles[voice] = decode_profile(self._bank_selection.resolve(voice))
-        return self._bank_profiles[voice]
+        req = request_for(job, identity)
+        voice, descriptor = req["voice_id"], req["bank_profile"]
+        # Revalidate the selected immutable bytes even on a decoded-profile
+        # or generated-WAV cache hit. Never reuse by voice ID alone.
+        payload = self._bank_selection.resolve(voice)
+        key = (identity[PUBLIC_KEY]["selection_sha256"], voice,
+               descriptor["profile_sha256"], descriptor["profile_bytes"])
+        if key not in self._bank_profiles:
+            self._bank_profiles[key] = decode_profile(payload)
+        # SDK takes a plain dictionary; detach it from the private cache. The
+        # decoded arrays are already read-only, so ordinary caller edits to
+        # the returned mapping cannot change subsequent conditioning.
+        return dict(self._bank_profiles[key])
 
     def _bank_stream(self, cue, profile):
         # Reuse the existing isolated session engine, but pass an explicit
