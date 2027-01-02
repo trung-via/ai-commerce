@@ -2058,10 +2058,21 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     receipt = "src/ai_commerce/production_runtime/receipt.py"
     worker = "src/ai_commerce/production_runtime/attended_worker.py"
     orchestrator = "src/ai_commerce/production_orchestration/orchestrator.py"
-    sources = {p: digest((root / p).read_bytes()) for p in (package, receipt, worker, orchestrator)}
+    assisted = "src/ai_commerce/distribution/a03_assisted.py"
+    affiliate = "src/ai_commerce/affiliate_release/evidence_pack.py"
+    direct = "src/ai_commerce/production_orchestration/direct_local_lifecycle.py"
+    sources = {p: digest((root / p).read_bytes()) for p in (
+        package, receipt, worker, orchestrator, assisted, affiliate, direct)}
     graph, complete = import_graph(root, sources)
     assert complete and package in graph[receipt] and receipt in graph[worker]
     assert receipt in graph[orchestrator]
+    # A13 evidence reads the A08 package and the registered direct lifecycle
+    # exports/inspects it. Both are genuine two-edge source consumers of BQ.
+    assert package in graph[assisted]
+    assert assisted in graph[affiliate] and assisted in graph[direct]
+    assert affiliate in by_name["a13"].paths
+    assert direct in by_name["direct-local-lifecycle"].paths
+    assert orchestrator in by_name["direct-local-lifecycle"].consumers
     assert worker in by_name["a04-pulse-handoff"].consumers
     assert orchestrator in by_name["production-orchestration"].paths
     assert orchestrator in by_name["wakehub-runtime"].consumers
@@ -2074,12 +2085,12 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     # A08's receipt path also reaches the established A17 consumers.
     expected = (
         "a03", "a03-brain-aggregate", "a04-pulse-handoff",
-        "a08", "a17-2", "a17-3",
+        "a08", "a13", "a17-2", "a17-3",
         "b0-3", "b0-4", "b0-s", "b0-s3", "b0-s3b",
         "b1-3-audio", "b1-3-subtitle", "b3-next-brief", "b3-operations-dashboard",
         "b3-portfolio", "bq-01a", "bq-01b", "bq-02a", "bq-02b", "bq-03a",
         "bq-03b", "bq-04a", "bq-04b", "bq-05a", "bq-05b0", "bq-05b1",
-        "bq-06a", "bq-06b", "production-orchestration",
+        "bq-06a", "bq-06b", "direct-local-lifecycle", "production-orchestration",
         "real01-a08-assisted", "real01-m6-audio-srt", "real01-package-bridge", "wakehub-runtime",
     )
     assert affected.runnable and not affected.missing_mapping
@@ -2088,7 +2099,9 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     assert orchestrator in aggregate.consumers
     assert set(affected.affected_paths) & set(
         (*aggregate.paths, *aggregate.consumers)) == {orchestrator}
-    assert {package, receipt, worker, orchestrator} <= set(affected.affected_paths)
+    assert {package, receipt, worker, orchestrator, assisted, affiliate, direct} <= set(affected.affected_paths)
+    assert set(affected.affected_paths) & set(by_name["a13"].paths) == {affiliate}
+    assert set(affected.affected_paths) & set(by_name["direct-local-lifecycle"].paths) == {direct}
     for name in ("b0-3", "b0-4", "b0-s", "b0-s3", "b0-s3b"):
         assert receipt in (*by_name[name].paths, *by_name[name].consumers)
     for name in expected[1:]:
@@ -2110,7 +2123,7 @@ def test_bq01a_current_owner_closure_keeps_b0_imports_but_not_test_only_fanout()
     assert test_only.selected_groups == ("bq-01a",)
     assert test_only.selected_tests == tuple(sorted(by_name["bq-01a"].tests))
     assert "ONBOARD_CONSUMER_OWNER_CLOSURE" not in test_only.reason_codes
-    assert not {package, receipt, worker, orchestrator} & set(test_only.affected_paths)
+    assert not {package, receipt, worker, orchestrator, assisted, affiliate, direct} & set(test_only.affected_paths)
 
 
 def test_windows_collection_sandbox_control_selects_registered_owner_after_recovery(tmp_path):
