@@ -12,7 +12,7 @@ from ai_commerce.production_orchestration import a03_brain_acceptance as accepta
 from ai_commerce.production_orchestration import direct_local_lifecycle as lane
 from ai_commerce.production_orchestration.contracts import canonical_bytes, digest
 from .scene_dub import plan, stamp
-from .voice_jobs import SCHEMA, request_for, cache_key, _capacity, _json, _digest
+from .voice_jobs import receipt_contract, request_for, cache_key, _capacity, _json, _digest
 
 
 def consume_preview(owner, key, *, grants, preview_kwargs, variant, render_spec, render_receipt, voice_identity, synthetic_fixture=False, width=1080, height=1920,
@@ -87,9 +87,10 @@ def consume_preview(owner, key, *, grants, preview_kwargs, variant, render_spec,
     for job, row in zip(p["jobs"], receipts):
         r = row["receipt"]
         a = r.get("audio", {})
-        if (r.get("schema") != SCHEMA or r.get("key") != cache_key(job, voice_identity)
+        schema, _, delivery = receipt_contract(job, voice_identity)
+        if (r.get("schema") != schema or r.get("key") != cache_key(job, voice_identity)
                 or r.get("request") != request_for(job, voice_identity) or r.get("role") != job["role"]
-                or r.get("filename") != job["wav"] or r.get("delivery_applied") != "stock_preset_only"
+                or r.get("filename") != job["wav"] or r.get("delivery_applied") != delivery
                 or r.get("window_samples") != _capacity(job)
                 or any(r.get(k) != job[k] for k in ("start_ms", "end_ms", "start_sample", "end_sample"))
                 or row.get("receipt_sha256") != _digest(_json(r))
