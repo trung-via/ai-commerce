@@ -205,6 +205,143 @@ def test_direct_own_completed_journal_tamper_rejects_no_mutation(direct, tmp_pat
     assert rows(owner) == before
 
 
+def test_label_font_coverage():
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, unmapped_caption_chars
+
+    coverage = frozenset(map(ord, "CỘT H"))
+    assert unmapped_caption_chars("CỘT H  ✓✓", mapped_codepoints=coverage) == ("✓",)
+    assert unmapped_caption_chars("CỘT H", mapped_codepoints=coverage) == ()
+    with pytest.raises(CreativeValidationError):
+        unmapped_caption_chars("CỘT H", mapped_codepoints={True})
+
+
+def _check_caption_window(args):
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, direct_caption_breaks
+
+    # Inject reviewer annotations, not OCR or a claim about fixture pixels.
+    review = dict(args, fps=2, outgoing="seg1", incoming="seg2", boundary=9,
+                  expected="TỦ B", start=7, stop=11,
+                  readings=[(7, "TU\u0309 B"), (8, None), (9, "TU B"), (10, "")])
+    assert direct_caption_breaks(**review) == ((9, 10), (8,))
+    swapped = [(i, "TỦ D") for i in range(7, 11)]
+    assert direct_caption_breaks(**{**review, "readings": swapped}) == ((7, 8, 9, 10), ())
+    for change in ({"boundary": 8}, {"fps": 24}, {"incoming": "seg1"}, {"outgoing": "seg2"},
+                   {"expected": " "}, {"stop": 22}, {"start": 9}, {"video_sha256": "0" * 64},
+                   {"readings": swapped[:-1]}, {"readings": swapped[::-1]},
+                   {"readings": swapped[:-1] + [(10, False)]}):
+        with pytest.raises(CreativeValidationError):
+            direct_caption_breaks(**{**review, **change})
+
+
+@pytest.mark.parametrize("question,label,other,initial,action,result,reaction,end", [
+    ("Ai nhận đúng hộp?", "BÀN 06", "BÀN 09", "Hộp nằm trên quầy",
+     "Người bán xoay thẻ bàn về phía khách", "Thẻ ngay cạnh hộp",
+     "Khách giơ thẻ cùng số rồi nhận hộp", "Khách cầm hộp bên thẻ"),
+    ("Mở đúng ngăn nào?", "TỦ B", "TỦ D", "Chìa trên tay",
+     "Người giữ chìa lật nhãn", "Nhãn quay ra ngoài",
+     "Người kia chỉ vào ngăn trùng nhãn rồi mở", "Ngăn mở, nhãn chìa vẫn rõ"),
+])
+@pytest.mark.parametrize("fault", ["none", "swap", "both", "font"])
+def test_caption_across_cut(direct, tmp_path, fault, question, label, other, initial, action, result, reaction, end):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, caption_breaks, unmapped_caption_chars
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-10.v1", question=question,
+                              fit_reason="Cần cùng mã để nối người giao với người nhận")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Giữ cận", "Cắt sang người đối diện")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["critique"][0]["text"] = "Không thấy phản ứng"
+    body["r2"]["critique"][1]["text"] = "Có thể nhầm mã khi đổi góc"
+    body["r2"]["select"]["rationale"] = "Thấy cả hai người"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tự nhiên", lighting_direction="Hắt mềm",
+                physics_invariants=["Giữ hướng tay"], temporal_invariants=["Giao rồi nhận"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((initial, action, result), (result, reaction, end))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                 lighting="Hắt mềm", visual_style="Tự nhiên",
+                                 camera=dict(framing=("Cận tay", "Cận mặt")[i], lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ hướng tay")
+    for line in plan["script"]:
+        line["delivery_notes"] = "Im lặng, không chèn chữ"
+    plan["qa_expectations"][0].update(criterion="Thấy tay", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Theo hướng tay"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["camera"]["framing"] = "Cận tay và mã, chừa dải dưới"
+    plan["scenes"][1]["camera"]["framing"] = "Qua vai thấy mặt và mã, chừa dải dưới"
+    prefix = "Im lặng, nhãn dưới khung hình suốt cảnh: "
+    plan["script"][0]["delivery_notes"] = prefix + (other if fault == "both" else label)
+    plan["script"][1]["delivery_notes"] = prefix + (other if fault in ("both", "swap") else label)
+    criterion = "Giữ đúng nhãn " + label
+    for i in (1, 2):
+        plan["qa_expectations"].append(dict(check_id=f"caption{i}", target=f"scene:s{i}",
+            criterion=criterion, verification_method="24 fps, inspect [42,54) across cut at 48",
+            claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": criterion, "s2": criterion}
+
+    # Fixture coverage only. Test a missing accented glyph even when both labels agree.
+    coverage = set(map(ord, label + other))
+    if fault == "font":
+        coverage.remove(ord(label[1]))
+
+    def critique(spec):
+        first, second = spec.scenes
+        if first.state_s1 != second.state_s0 or any(s.duration_seconds != 2 for s in spec.scenes):
+            return None
+        captions = [line.delivery_notes.removeprefix(prefix) for line in spec.script]
+        if any(unmapped_caption_chars(c, mapped_codepoints=coverage) for c in captions):
+            return None
+        samples = [(i, captions[int(i >= 48)]) for i in range(42, 54)]
+        wrong, unknown = caption_breaks(expected=label, start=42, stop=54, readings=samples)
+        return None if wrong or unknown else notes
+
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1", critique=critique)
+    assert critique(old) is None and review(old) is None
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if fault == "none" else None
+    assert review(current) == expected
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == expected
+
+    class InputObserved(Exception):
+        pass
+
+    def observe(scene, lines, note, folder):
+        assert scene == first and note == criterion
+        assert lines == tuple(s for s in current.script if s.scene_id == "s1")
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if fault != "none":
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
 def test_direct_after_witness_before_receipt_readback_resumes(direct, tmp_path, monkeypatch):
     owner, key, assets, grants = prepare(direct, tmp_path)
     actual = lane.readback
@@ -572,6 +709,7 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
         altered["record_sha256"] = sha256_bytes(canonical_bytes(altered))
         with pytest.raises(CreativeValidationError, match="review scene mismatch"):
             direct_scene_at_frame(**{**args, "manifest": altered}, frame_index=0)
+    _check_caption_window(args)
     assert events == ["critique", *assets]
 
 
