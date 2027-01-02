@@ -33,6 +33,70 @@ def _index(value, count):
     return value
 
 
+def context_readings(predictions, detail, wide):
+    """Filter competing readings of the same event before and after a wider view.
+
+    Use the same Boolean questions in both views. None means unknown, including
+    an unconstrained prediction. Contradictory observations exclude every
+    reading, even if the corresponding prediction was unconstrained.
+    """
+    _need(type(predictions) is dict and len(predictions) >= 2, "context needs alternatives")
+    for key in predictions:
+        require_text(key, "context alternative")
+    _need(type(detail) in (list, tuple) and detail, "empty context observations")
+    for row in (detail, wide, *predictions.values()):
+        _need(type(row) in (tuple, list) and len(row) == len(detail)
+              and all(x is None or type(x) is bool for x in row), "invalid context observations")
+
+    def compatible(a, b):
+        return all(x is None or y is None or x is y for x, y in zip(a, b))
+
+    before = tuple(k for k, row in predictions.items() if compatible(row, detail))
+    after = tuple(k for k in before if compatible(predictions[k], wide)) if compatible(detail, wide) else ()
+    return before, after
+
+
+def with_context_reveal(critique, *, detail_id, wide_id, check_id, predictions, detail, wide, intended):
+    """Optional critique for two views of one action. Bind via SceneStudy.preflight.
+
+    A previously ambiguous reading must become unique within the supplied
+    alternatives. Require a shared positive cue and an explicit distinguishing
+    prediction against each remaining rival. Observe every concrete target
+    prediction directly in at least one view. Editorial review must still
+    confirm the cue meanings, event identity and adequacy of the alternatives.
+    """
+    for key in (detail_id, wide_id, check_id, intended):
+        require_text(key, "context reference")
+    before, after = context_readings(predictions, detail, wide)
+    _need(callable(critique) and detail_id != wide_id and intended in predictions, "invalid context review")
+    target = predictions[intended]
+    shared = any(a is b is expected is True for a, b, expected in zip(detail, wide, target))
+
+    def distinguishes(rival):
+        for old, seen, want, other in zip(detail, wide, target, predictions[rival]):
+            if old is None and seen is not None and seen is want and other is not None and other is not seen:
+                return True
+        return False
+
+    covered = all(want is None or a is want or b is want for want, a, b in zip(target, detail, wide))
+    resolved = (shared and covered and len(before) > 1 and after == (intended,)
+                and all(distinguishes(k) for k in before if k != intended))
+
+    def review(spec):
+        if not resolved or type(spec) is not ProductionPackageSpec:
+            return None
+        if not any(a.scene_id == detail_id and b.scene_id == wide_id
+                   for a, b in zip(spec.scenes, spec.scenes[1:])):
+            return None
+        if not any(q.target == f"scene:{wide_id}" and q.check_id == check_id
+                   and q.claim_authority == "HYPOTHESIS" and q.verification_status == "UNVERIFIED"
+                   for q in spec.qa_expectations):
+            return None
+        return critique(spec)
+
+    return review
+
+
 @dataclass(frozen=True, slots=True)
 class A03AggregateR2:
     """Pure local semantic projection; not a legacy ConceptRecord receipt."""
