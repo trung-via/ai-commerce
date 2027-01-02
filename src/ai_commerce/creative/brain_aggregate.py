@@ -187,6 +187,51 @@ def direct_a03_inputs(record):
                 authorized_source_refs=task["evidence_refs"], concept_count=task["bounds"]["concept_count"])
 
 
+@dataclass(frozen=True, slots=True)
+class WitnessWindow:
+    """Optional silent shot. Require continuous planned coverage through an event.
+
+    Local half-open frame intervals. Looking toward a mark does not prove
+    comprehension. Editorial review and actual footage remain necessary.
+    """
+
+    fps: int
+    event: tuple[int, int]
+    visible: tuple[int, int]
+    aligned: tuple[int, int]
+
+    def cue(self):
+        return (f"Im lặng. {self.fps} fps, khung cục bộ [đầu, cuối). "
+                f"Thao tác {self.event}, rõ cả mắt và vật {self.visible}, nhìn đúng vật {self.aligned}.")
+
+    def covers(self, seconds, output_fps):
+        from fractions import Fraction
+
+        if type(self.fps) is not int or type(output_fps) is not int or self.fps != output_fps or self.fps <= 0:
+            return False
+        count = Fraction(str(seconds)) * self.fps
+        for span in (self.event, self.visible, self.aligned):
+            if (type(span) is not tuple or len(span) != 2 or any(type(v) is not int for v in span)
+                    or count.denominator != 1 or not 0 <= span[0] < span[1] <= count):
+                return False
+        return max(self.visible[0], self.aligned[0]) <= self.event[0] and (
+            self.event[1] <= min(self.visible[1], self.aligned[1]))
+
+    def guard(self, critique, *, shot, criterion, method, output_fps):
+        def review(spec):
+            lines = [s for s in spec.script if s.scene_id == shot.scene_id]
+            if (shot not in spec.scenes or not self.covers(shot.duration_seconds, output_fps)
+                    or len(lines) != 1 or lines[0].speech_mode != "SILENCE"
+                    or lines[0].delivery_notes != self.cue()
+                    or not any(q.target == f"scene:{shot.scene_id}" and q.criterion == criterion
+                               and q.verification_method == method and q.claim_authority == "HYPOTHESIS"
+                               and q.verification_status == "UNVERIFIED" for q in spec.qa_expectations)):
+                return None
+            notes = critique(spec)
+            return notes if isinstance(notes, dict) and notes.get(shot.scene_id) == criterion else None
+        return review
+
+
 def direct_a03_observation(record, raw):
     inputs = direct_a03_inputs(record)
     # Check the binding before occupying the original-response slot. Malformed

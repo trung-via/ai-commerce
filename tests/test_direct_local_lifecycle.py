@@ -118,6 +118,151 @@ def test_direct_three_edges_forward_exact_receipts_and_no_replay(direct, tmp_pat
     assert rows(owner) == before
 
 
+@pytest.mark.parametrize("item,move,end", [
+    ("kẹp giấy đỏ", "Bóp kẹp rồi nhả lên góc giấy", "Kẹp giữ góc giấy"),
+    ("thẻ tên xanh", "Xoay thẻ từ cạnh hẹp tới chính diện", "Mặt thẻ hướng ra ngoài"),
+])
+@pytest.mark.parametrize("mode", ["clear", "late", "early", "cut", "edge", "blink", "clock",
+                                  "stale", "caption", "veto", "other_note", "crop", "retime"])
+def test_witness_delivery(direct, tmp_path, item, move, end, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, WitnessWindow
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    question = f"Mắt người bên phải có hướng vào {item} suốt thao tác không?"
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-22.v1", question=question,
+                              fit_reason="Cần phân biệt nhìn trong lúc làm với nhìn kết quả")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Chỉ thấy kết quả", "Theo hướng mắt")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Thiếu thời điểm nhìn"
+    body["r2"]["critique"][1]["text"] = "Góc máy cần tách vật khỏi nền"
+    body["r2"]["select"]["rationale"] = "Để người xem tự nối hai hình"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tối giản", lighting_direction="Hắt mềm",
+                physics_invariants=["Không che mắt"], temporal_invariants=["Giữ trục trái phải"],
+                creative_freedoms=["Màu nền"])
+    intention = f"Đặt {item} bên trái, người quan sát bên phải"
+    start = f"Tay giữ {item}, người bên phải nhìn xuống bàn"
+    action = f"{move} ở f16–31, giữ cả hai trong hình, mắt hướng vào {item} từ f12 tới hết f35"
+    criterion = f"Thấy liên tục hướng mắt về {item} trong toàn thao tác"
+    method = "Xem từng khung f16–31 của s2, đánh dấu che khuất hoặc nhìn lệch, không suy ý định"
+    for i, (x, y, z) in enumerate((("Bàn trống", intention, start),
+                                   (start, move + " rồi cắt sang mặt người quan sát", end))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=x, action=y, state_s1=z,
+                                lighting="Hắt mềm", visual_style="Tối giản",
+                                camera=dict(framing="Ngang mắt, tay trái khung và mặt phải khung",
+                                            lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ trục")
+    plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
+    plan["script"][1]["delivery_notes"] = "Im lặng. Cắt sang mặt sau khi xong"
+    plan["qa_expectations"][0].update(criterion=intention, target="scene:s1", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Nhìn sau khi xong"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    target = replace(old.scenes[1], action=action)
+    card = WitnessWindow(24, (16, 32), (0, 48), (12, 36))
+    cue = card.cue()
+    proposed = {
+        "late": replace(card, aligned=(17, 36)), "early": replace(card, aligned=(12, 31)),
+        "cut": replace(card, visible=(0, 31)), "edge": replace(card, aligned=(32, 48)),
+        "blink": replace(card, visible=(17, 48)), "retime": replace(card, event=(20, 32)),
+    }.get(mode, card)
+    output_fps = 30 if mode == "clock" else 24
+    notes = {"s1": intention, "s2": criterion}
+
+    def critique(spec):
+        if mode == "veto":
+            return None
+        return dict(notes, s2="Chỉ nhìn mặt") if mode == "other_note" else notes
+
+    guarded = card.guard(critique, shot=target, criterion=criterion, method=method, output_fps=output_fps)
+    plan["scenes"][1]["action"] = action
+    if mode == "crop":
+        plan["scenes"][1]["camera"]["framing"] = "Chỉ thấy mặt"
+    plan["script"][1]["delivery_notes"] = "Nhìn sau" if mode == "stale" else proposed.cue()
+    plan["qa_expectations"].append(dict(check_id="eyes", target="scene:s2", criterion=criterion,
+        verification_method="Đọc chữ" if mode == "caption" else method,
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=guarded)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode == "clear" else None
+    assert review(old) is None and review(current) == expected
+    if mode == "clear":
+        assert current.qa_expectations[-1].verification_method == method
+        assert current.scenes[0] == old.scenes[0] and current.transitions == old.transitions
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert loaded.qa_expectations[-1].verification_method == plan["qa_expectations"][-1]["verification_method"]
+    assert review(loaded) == expected
+    timeline = lane.bridge._timeline(loaded, output_fps)
+    assert timeline[0]["duration_frames"] == timeline[1]["start_frame"] == 2 * output_fps
+    assert timeline[1]["script_segments"][0]["delivery_notes"] == plan["script"][1]["delivery_notes"]
+    if expected:
+        # Same timing and script with a foreign visual must not inherit this review.
+        other = replace(first, state_s1="Vật đã bị thay")
+        swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
+        assert lane.bridge._timeline(swapped, output_fps) == timeline
+        assert review(swapped) is None
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        if scene == first:
+            assert note == intention and lines[0].delivery_notes == "Im lặng. " + intention
+            return {"path": str(folder / "unused.png")}
+        assert seen == ["s1", "s2"] and scene == second and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=output_fps,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=output_fps,
+                                        critique=review, build_scene=observe)
+
+
+def test_witness_half_open_coverage():
+    from ai_commerce.creative.brain_aggregate import WitnessWindow
+
+    spans = [(i, j) for i in range(7) for j in range(i + 1, 7)]
+    for event in spans:
+        for visible in spans:
+            for aligned in spans:
+                card = WitnessWindow(24, event, visible, aligned)
+                common = set(range(*visible)) & set(range(*aligned))
+                assert card.covers(0.25, 24) == (set(range(*event)) <= common)
+    for bad in ((0, 0), (False, 1), (0, 7), (-1, 1), (0, 1.0), (2, 1)):
+        assert not WitnessWindow(24, bad, (0, 6), (0, 6)).covers(0.25, 24)
+    assert not card.covers(0.26, 24)
+    assert not card.covers(0.25, 30)
+
+
 def test_direct_stale_grant_no_new_rows(direct, tmp_path):
     owner, key, assets, grants = prepare(direct, tmp_path)
     before = rows(owner)
