@@ -6,8 +6,7 @@
     "src/ai_commerce/scene_dub/local_input.py",
     "src/ai_commerce/scene_dub/scene_analysis.py",
     "src/ai_commerce/scene_dub/voice_jobs.py",
-    "src/ai_commerce/scene_dub/consumer.py",
-    "src/ai_commerce/scene_dub/voice_bank.py"
+    "src/ai_commerce/scene_dub/consumer.py"
   ],
   "tests": [
     "tests/test_scene_dub.py",
@@ -15,8 +14,7 @@
     "tests/test_scene_dub_scene_analysis.py",
     "tests/test_scene_dub_voice_jobs.py",
     "tests/test_scene_dub_render.py",
-    "tests/test_scene_dub_consumer.py",
-    "tests/test_scene_dub_voice_bank.py"
+    "tests/test_scene_dub_consumer.py"
   ],
   "acs": ["SCENEDUB.sd01"],
   "consumers": [],
