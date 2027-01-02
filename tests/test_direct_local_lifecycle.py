@@ -512,6 +512,94 @@ def test_owner_editorial_without_product_advisory_preserves_optional_preview(tmp
     assert output["publication_status"] == "NOT_ATTEMPTED"
 
 
+@pytest.mark.parametrize("question,initial,cue,result,reaction,end,criterion", [
+    ("Ai thấy bóng bay rời ghế trước?", "Bóng buộc lỏng trên ghế sau lưng người chụp",
+     "Người chụp vẫn chỉnh máy khi dây tuột và bóng nhấc khỏi ghế",
+     "Bóng cao hơn ghế, người chụp vẫn cúi", "Người chụp quay lại, tay giữ máy",
+     "Ghế trống, bóng ở góc trần", "Thấy khoảng hở dưới bóng trước khi người chụp quay"),
+    ("Khi nào biết giấy đã hết?", "Cuộn giấy gần hết trên trục, người bán nhìn khách",
+     "Người bán vẫn nhìn khách khi đuôi giấy rời trục",
+     "Lõi trống, người bán chưa cúi xuống", "Người bán nhìn xuống và lấy cuộn mới",
+     "Cuộn mới nằm cạnh lõi trống", "Thấy lõi trống trước khi người bán nhìn xuống"),
+])
+def test_cue_before_reaction_delivery(direct, tmp_path, question, initial, cue, result, reaction, end, criterion):
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-07.v1", question=question,
+                              fit_reason="Người xem có thể nhận ra thay đổi trước nhân vật")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Chỉ có phản ứng", "Thấy trước một nhịp")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["select"]["rationale"] = "Giấu dấu hiệu tới điểm cắt"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tự nhiên", lighting_direction="Hắt mềm",
+                physics_invariants=["Trục máy cố định"], temporal_invariants=["Giữ thứ tự hai cảnh"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((initial, cue, result), (result, reaction, end))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                 lighting="Hắt mềm", visual_style="Tự nhiên",
+                                 camera=dict(framing=("Cận mặt", "Cả người và vật")[i],
+                                             lens="50mm", movement="tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ hướng nhìn")
+    plan["script"][0]["delivery_notes"] = "Im lặng, chỉ thấy mặt"
+    plan["script"][1]["delivery_notes"] = "Im lặng, phản ứng sau điểm cắt"
+    plan["qa_expectations"][0].update(criterion="Thấy mặt", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Chờ tới cảnh sau"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["camera"]["framing"] = "Cả người và vật trong một khung"
+    plan["script"][0]["delivery_notes"] = "Im lặng, lộ dấu hiệu từ f36, chưa quay đầu"
+    plan["qa_expectations"][0].update(check_id="cue", criterion=criterion, claim_authority="HYPOTHESIS",
+                                      verification_method="24 fps, inspect s1 [0,48), cue from f36 for 3+ frames")
+    notes = {"s1": criterion, "s2": reaction}
+
+    def critique(spec):
+        first, second = spec.scenes
+        if first.state_s1 != second.state_s0 or first.duration_seconds * 24 < 36 + 3:
+            return None
+        return notes
+
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1", critique=critique)
+    assert review(old) is None
+    current = ProductionPackageSpec.from_dict(plan)
+    assert review(current) == notes
+    first, second = current.scenes
+    assert critique(replace(current, scenes=(replace(first, duration_seconds=1.5), second))) is None
+    assert critique(replace(current, scenes=(first, replace(second, state_s0=initial)))) is None
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == notes
+
+    class InputObserved(Exception):
+        pass
+
+    def observe(scene, lines, note, folder):
+        assert scene == first and note == criterion
+        assert lines == tuple(s for s in current.script if s.scene_id == "s1")
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
 def test_script_first_direct_order_and_resume(direct, tmp_path):
     owner, key, assets, grants = prepare(direct, tmp_path)
     imported = {k: dict(v, asset_origin="LOCAL_IMPORTED_PREVIEW") for k, v in assets.items()}
@@ -565,6 +653,20 @@ def test_script_first_direct_order_and_resume(direct, tmp_path):
                    {"frame_index": -1}, {"frame_index": True}, {"frame_index": 21}):
         with pytest.raises(CreativeValidationError):
             direct_scene_at_frame(**{**args, "frame_index": 0, **change})
+    from ai_commerce.creative.brain_aggregate import direct_cue_onset
+
+    qa = direct_scene_at_frame(**args, frame_index=0)[3][0]
+    cue_args = dict(args, scene_start=0, check_id=qa.check_id, fps=2, hold_frames=2,
+                    observations=[False, True, None, False, True, True, False, False, False])
+    assert direct_cue_onset(**cue_args) == (1, 4)
+    for value, bounds in ((None, (0, None)), (False, (None, None)), (True, (0, 0))):
+        assert direct_cue_onset(**{**cue_args, "observations": [value] * 9}) == bounds
+    for change in ({"scene_start": 1}, {"fps": 24}, {"check_id": "wrong"}, {"hold_frames": True},
+                   {"hold_frames": 0}, {"hold_frames": 10}, {"observations": [True] * 8},
+                   {"observations": [True] * 8 + [1]}, {"video_sha256": "0" * 64}):
+        with pytest.raises(CreativeValidationError):
+            direct_cue_onset(**{**cue_args, **change})
+
     for change in ({"start_frame": 10}, {"duration_frames": 11}, {"script_segments": []}):
         altered = json.loads(json.dumps(manifest))
         altered["scene_timeline"][1].update(change)
