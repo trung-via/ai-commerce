@@ -471,3 +471,29 @@ def inspect_a04_direct_readiness(owner, a10_request_sha256):
     except (OSError, ValueError, TypeError, KeyError, RecursionError, OrchestrationError):
         return "HOLD_A04_DIRECT_PACKAGE_UNVERIFIED", None, None
     return "A04_DIRECT_AGGREGATE_READINESS_VERIFIED", result, receipt
+
+
+def direct_question_inputs(study, study_review, *, report, scene_id, objective_mode, subtitles_srt, subtitle_origin):
+    """Optional kwargs for fresh direct local, never an acceptance or build.
+
+    Pass this mapping intact. Bind critique to the same local SRT path sent
+    to the lifecycle. M6 validates the file before calling this critique.
+    """
+    path = local_path(subtitles_srt)
+
+    def current_digest():
+        return bytes_digest(read_local(path, limit=64 * 1024))
+
+    review = study.question_across_cut(study_review, sidecar_sha256=current_digest)
+    bound = study.with_q2(review, report=report, scene_id=scene_id, objective_mode=objective_mode)
+
+    def critique(spec):
+        submitted = bound(spec)
+        if submitted is None or spec.scenes[1].scene_id != scene_id:
+            return None
+        refs = submitted["criteria"]["objective_action_or_information_payoff"]["scene_refs"]
+        if spec.scenes[2].scene_id not in refs:
+            return None
+        return submitted
+
+    return dict(critique=critique, subtitles_srt=str(path), subtitle_origin=subtitle_origin)
