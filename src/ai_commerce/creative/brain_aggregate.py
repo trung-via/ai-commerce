@@ -282,6 +282,7 @@ class ReframeIntent:
     target: str
     identity: IdentityContinuity
     opening: CameraSpec
+    opening_state: str
     opening_action: str
     lighting: str
     reveal: str
@@ -295,7 +296,7 @@ class ReframeIntent:
               "reframe needs an identity and camera")
         _need(type(self.minimum_seconds) in (int, float) and 0 < self.minimum_seconds < float("inf"),
               "invalid reframe minimum")
-        for field in ("target", "opening_action", "lighting", "reveal", "handoff", "action", "result"):
+        for field in ("target", "opening_state", "opening_action", "lighting", "reveal", "handoff", "action", "result"):
             require_text(getattr(self, field), field)
         _need(_norm(self.opening.framing).split() != _norm(self.reveal).split(),
               "reframe needs distinct views")
@@ -334,7 +335,8 @@ def _reframe_review(before, after, scene_id, identity_id, review, intent):
     if intent is not None:
         _need(scene_id == intent.target and intent.identity in after.identities
               and origin.camera == before.scenes[i].camera == intent.opening and framing == intent.reveal
-              and origin.action == intent.opening_action and origin.lighting == shot.lighting == intent.lighting
+              and origin.state_s0 == intent.opening_state and origin.action == intent.opening_action
+              and origin.lighting == shot.lighting == intent.lighting
               and shot.state_s0 == intent.handoff and shot.action == intent.action and shot.state_s1 == intent.result
               and shot.duration_seconds >= intent.minimum_seconds
               and [s.delivery_notes for s in after.script if s.scene_id == origin.scene_id] == [intent.handoff],

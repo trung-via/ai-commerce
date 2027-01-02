@@ -52,7 +52,7 @@ Kiểm không có tiếng hoặc chữ báo trước. Thời lượng s2 chưa b
 
 Main 772436ba54995395caf48ea736942e9565eb9a7e đã có SceneStudy và kiểm đổi góc bài 29. Nó so hai bản với nhau nên bỏ lọt góc sai khi chỉ dẫn và ghi chú cùng sai.
 
-1. Trước R2, chọn ReframeIntent chỉ cho hai cảnh nối thẳng cùng sáng, cùng ống kính và chuyển động máy. Chốt mốc, góc đầu, hành động hai phía, trạng thái nối, góc đích, kết quả và thời lượng tối thiểu riêng cho brief. SceneStudy.select nhận lựa chọn này. SHA-256 của lựa chọn đi theo lý do R2 và giả thuyết R3. Đổi lựa chọn sau khi viết làm sai liên kết. Hash không chứng minh tác giả độc lập hoặc giờ quyết định.
+1. Trước R2, chọn ReframeIntent chỉ cho hai cảnh nối thẳng cùng sáng, cùng ống kính và chuyển động máy. Chốt S0, mốc, góc đầu, hành động hai phía, trạng thái nối, góc đích, kết quả và thời lượng tối thiểu riêng cho brief. SceneStudy.select nhận lựa chọn này. SHA-256 của lựa chọn đi theo lý do R2 và giả thuyết R3. Đổi lựa chọn sau khi viết làm sai liên kết. Hash không chứng minh tác giả độc lập hoặc giờ quyết định.
 2. A giữ cận. B giữ cùng sự kiện nhưng đổi framing và delivery_notes s2, thêm QA về trạng thái cuối. Không thêm trường hợp đồng. preflight kiểm dự định và hai bản chưa ghi. with_q2 kiểm ghi chú cả hai phía, giữ quyền bác của critic. Mỗi task chỉ ghi một đáp án. A04 đọc gói theo chuỗi observation/R2/R3, không gọi sản xuất. Dừng tại đầu vào build_scene.
 3. Cục bộ dùng parser, sidecar tạm và inspect_a03_direct_production_package thật, trích đoạn lifecycle và timeline cùng main. Owner, đường dẫn, quyền, canvas và ý kiến critic là giả lập. Test PR dùng fixture owner và inspect_a04_direct_readiness của dự án. Không có chạy sản xuất.
 
@@ -60,12 +60,14 @@ Main 772436ba54995395caf48ea736942e9565eb9a7e đã có SceneStudy và kiểm đ�
 |---|---:|---:|---:|
 | 38 ca chung trên main, chỉ truyền reframe_identity | 0 | 8 | 30 |
 | Cùng 38 ca với dự định trước R2 | 24 | 10 | 4 |
-| Thêm 6 ca sai target, identity hoặc đổi dự định sau R2, tổng 44 | 30 | 10 | 4 |
+| Thêm 8 ca sai target, identity, đổi S0 hoặc đổi dự định sau R2, tổng 46 | 32 | 10 | 4 |
 | Hồi quy 38 ca bài 29, không bật lựa chọn mới | 26 | 8 | 4 |
 
 Ở phép so 38 ca, dữ liệu cảnh giữ nguyên giữa các phiên bản, lý do và giả thuyết phiên bản mới có thêm hash. Với main, quan sát cả đầu vào sai bằng cách bỏ khẳng định chỉ dành cho đầu vào đúng trong hàm quan sát. Không đổi điều kiện của lifecycle. Hai A và hai B tới s2 như dự kiến. Đây là thử nghiệm riêng trên brief mới, không thay gói đã ghi ở bài 29. Ngoài bảng còn một test lựa chọn, từ chối thời lượng không hợp lệ và kiểm hành vi bỏ qua. Thử ghép cục bộ hai file với #2827 tại 421ce88e, không xung đột và log fixture khớp. Không cập nhật nhánh đó.
 
-**Các lần thất bại.** Chỉ kiểm tên khung và kết quả vẫn lọt 8 ca đổi mô tả vật, tay che vật, lia khỏi vật hoặc rút s2 còn ba khung. Khóa thêm các chi tiết ấy vẫn lọt 4 ca lộ trước và tắt đèn. Bản cuối kiểm cả động tác đầu và ánh sáng đã duyệt trong cặp này. Vẫn có thể sai nếu chốt sai từ đầu, hoặc cảnh quay không làm đúng lời. Câu tương đương viết khác có thể bị bác do so nguyên văn.
+**Các lần thất bại.** Chỉ kiểm tên khung và kết quả vẫn lọt 8 ca đổi mô tả vật, tay che vật, lia khỏi vật hoặc rút s2 còn ba khung. Khóa thêm các chi tiết ấy vẫn lọt 4 ca lộ trước và tắt đèn. Bản cuối kiểm cả động tác đầu và ánh sáng đã duyệt trong cặp này. Bổ sung hai ca đổi S0 sau lựa chọn, cả hai bị chặn trước ghi. Khi thử riêng với harness cũ, thay S0 cũng làm lệch binding ở parser nên không tính hai ca này vào mức cải thiện.
+
+**Giới hạn đã tái hiện ngoài 46 ca.** Giữ nguyên hai brief nhưng chọn sai ngay từ đầu. Đặt góc đích vẫn nhìn cận tay không thấy vật, hoặc cho S0 lộ sản phẩm. Để critic giả lặp lại lựa chọn. Cả bốn vẫn tới s2, package lần lượt d31587597d9b, c5d245c05b98, 231af42ba98a, cbb5421bb1ce. Cần người đánh giá độc lập xem brief và hai góc trước khi chốt. Câu tương đương viết khác có thể bị bác do so nguyên văn.
 
 **Thử nhịp.** Giữ tổng 72 khung. Với mỗi brief chọn tối thiểu 1,25 s cho s2 như giả thuyết thử. Đổi điểm cắt f30, f36 và f42 đều đến builder, f45 để lại 27 khung nên cả hai bị chặn. Đây là kết quả kiểm lịch, chưa chọn được nhịp hài tốt nhất.
 
@@ -74,13 +76,13 @@ Log cục bộ tại f36. Mỗi dòng gồm nhánh, setup, SHA-256 package, R2 v
 ```text
 control Dải đỏ căng b3f073404fc4f0800c31cab517b2be847706024ec9ab4b777540eb2f7b47c1fa b9a8fc1e9c6f2f24be334cd688d05ef93d7ab018da085bac4173cf8e384e6305 d8423be88dfff8295f4232ef4c24b989f15593c001423e1f78d0a7cf766b8baf
 Cận kéo và chấm trắng Giữ cận
-clean Dải đỏ căng 819f7d28c47605521a761ab3cd8ca4a0faddc99f09190e7c2965ae65c10ab03b e3b82b262dbace6ad9ae8ba84b7a8ab186e79ea7b3be18a7269e677b1585ec39 7b1b91ea87211672beb2d21d29dc65da9304090965930c070d7360a27211c806
+clean Dải đỏ căng dd66d12d4bfcf9f3e64abb00adc9c8c19f54ae0a88a09d10e0c3434064d557b3 1252301e9356d213db54ca0114883bc1511734b58cdc9f4701d07f70a5ea55d0 a63ca8d821a3894a56dac139c2bd4152fbcdee6b918db8675b8127a0cca5dc3f
 Thấy cả kệ tiêu và hai đầu dải đỏ Thấy cả kệ tiêu và hai đầu dải đỏ
 control Màn nhung khép 0d5cae47ecfc45aa7b748cab8d3a4c04d22976c8992ca4c3d169605ce1243f8f f23109f78bada98438014be7b306d1c16c56168f9b4c4699681218d91c7a432e 90262fdfece02785937719667d9b6f284731e20280eb7663eb07e50f5f7dd710
 Cận tay và tua vàng Giữ cận
-clean Màn nhung khép d7578c79f7258c22f49b9be214d22adbc23edf4fff7892854659266a2d554617 f55b6237ca8c052e2183388aa401be4bb492341f69786c02b4a164caea8ebaee e59558a12ed3f38d8c93589cd1a3b225c8dfc3896a245673253a525e1db66c6b
+clean Màn nhung khép a642a2532879a17ae63b499f3455247dcde03a7ee34963dd1460b52e6fdfbf8b 0c9a3b10fc9bde1b8e0ad29449b57e49868b3ef921f422ee083803bb86aff0e8 9590e3c1f298ecb890b7c1729088eda7798b2209102f3a5c9d54623992a141d0
 Thấy đĩa bánh giữa hai vạt màn Thấy đĩa bánh giữa hai vạt màn
-Counter({None: 30, 'Q2': 10, 'control': 2, 'clean': 2})
+Counter({None: 32, 'Q2': 10, 'control': 2, 'clean': 2})
 ```
 
 ## Q4 → Q5 trên đối chứng MX Master 3S

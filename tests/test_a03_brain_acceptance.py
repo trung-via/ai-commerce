@@ -1860,7 +1860,7 @@ def test_reframe_intent_is_optional_and_bound_to_the_choice():
     from ai_commerce.creative.models import CameraSpec, IdentityContinuity
 
     choice = ReframeIntent("s2", IdentityContinuity("obj:a", "OBJECT", "Rèm", ("Tua",)),
-                           CameraSpec("Cận tay", "50mm", "Tĩnh"), "Nắm", "Mềm", "Toàn sân", "Khép", "Vén", "Mở", 1.25)
+                           CameraSpec("Cận tay", "50mm", "Tĩnh"), "Chờ", "Nắm", "Mềm", "Toàn sân", "Khép", "Vén", "Mở", 1.25)
     args = dict(lesson="AC5-31.v1", question="Ra mắt gì?")
     assert SceneStudy.select({}, **args, fit_reason=None, reframe=choice) is None
     plain = SceneStudy.select({}, **args, fit_reason="Thấy tỷ lệ")
@@ -1887,7 +1887,7 @@ def test_reframe_intent_is_optional_and_bound_to_the_choice():
 @pytest.mark.parametrize("mode", [
     "control", "clean", "origin", "payoff", "veto", "wrong_note",
     "synced", "early", "control_drift", "wrong_join", "wrong_result", "other_target", "other_identity",
-    "origin_cue", "origin_note", "rebound", "block", "switch", "pan", "short", "spoiler", "lighting",
+    "origin_cue", "origin_note", "rebound", "block", "switch", "pan", "short", "spoiler", "lighting", "start_drift",
 ])
 def test_planned_reframe(direct, tmp_path, prop, setup, action, edge, finish, result, opening, view, mode):
     from copy import deepcopy
@@ -1903,7 +1903,7 @@ def test_planned_reframe(direct, tmp_path, prop, setup, action, edge, finish, re
     intent = ReframeIntent(
         target="s1" if mode == "other_target" else "s2", identity=IdentityContinuity(anchor, "OBJECT", prop, (prop,)),
         opening=CameraSpec(opening, "50mm", "Tĩnh"), reveal=view, handoff=edge, action=finish, result=result,
-        opening_action=action, lighting="Sáng xiên", minimum_seconds=1.25,
+        opening_state=setup, opening_action=action, lighting="Sáng xiên", minimum_seconds=1.25,
     )
     study = SceneStudy.select(task, lesson="AC5-31.v1", question=question, reframe=intent,
                               fit_reason=f"Giữ nghi thức rồi lộ quy mô thật. {opening} → {view}")
@@ -1934,7 +1934,9 @@ def test_planned_reframe(direct, tmp_path, prop, setup, action, edge, finish, re
     plan["script"][1]["delivery_notes"] = "Giữ cận"
     plan["qa_expectations"][0].update(criterion=edge, verification_method="Kiểm dấu", claim_authority="HYPOTHESIS")
     body["r3"].update(production_spec=plan, hypotheses=["Cận tay đủ rõ"])
-    if mode == "spoiler":
+    if mode == "start_drift":
+        first["state_s0"] = "Sản phẩm lộ rõ ngay từ đầu"
+    elif mode == "spoiler":
         first["action"] = "Đưa sản phẩm ra trước rồi giấu lại"
     elif mode == "lighting":
         tail["lighting"] = "Tắt hết đèn, nền đen không thấy sản phẩm"
@@ -1977,7 +1979,7 @@ def test_planned_reframe(direct, tmp_path, prop, setup, action, edge, finish, re
             other.preflight(task, **args)
         return
     if mode in ("synced", "early", "control_drift", "wrong_join", "wrong_result", "other_target",
-                "other_identity", "origin_cue", "block", "switch", "pan", "short", "spoiler", "lighting"):
+                "other_identity", "origin_cue", "block", "switch", "pan", "short", "spoiler", "lighting", "start_drift"):
         if mode == "other_identity":
             args["reframe_identity"] = "obj:table"
         loose = replace(study, reframe=None)
