@@ -12,7 +12,7 @@ import wave
 
 from .voice_bank import (PUBLIC_KEY, BANK_RECEIPT_SCHEMA, BANK_CACHE_SCHEMA, public_request, validate_optin_identity,
                          BANK_NATIVE_MODE, BANK_IDENTITY_FIELDS, BANK_SAMPLING, LocalSelection,
-                         validate_native_identity, decode_profile)
+                         validate_native_identity, decode_profile_snapshot)
 
 RATE = 48000
 CACHE_SCHEMA = "SceneDubVoiceReceipt.v1"
@@ -315,11 +315,10 @@ class LocalVieNeuProducer:
         key = (identity[PUBLIC_KEY]["selection_sha256"], voice,
                descriptor["profile_sha256"], descriptor["profile_bytes"])
         if key not in self._bank_profiles:
-            self._bank_profiles[key] = decode_profile(payload)
-        # SDK takes a plain dictionary; detach it from the private cache. The
-        # decoded arrays are already read-only, so ordinary caller edits to
-        # the returned mapping cannot change subsequent conditioning.
-        return dict(self._bank_profiles[key])
+            self._bank_profiles[key] = decode_profile_snapshot(payload)
+        # Materialize fresh SDK dictionary AND ndarray objects: immutable
+        # backing bytes alone do not freeze ndarray shape/dtype metadata.
+        return self._bank_profiles[key].materialize()
 
     def _bank_stream(self, cue, profile):
         # Reuse the existing isolated session engine, but pass an explicit

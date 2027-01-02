@@ -273,8 +273,11 @@ def public_request(job, identity):
     delivery = job.get("delivery", "reference_conditioning_only")
     # Advisory rhythm metadata can be carried exactly; never accept a claim of applied expressive/pause work.
     require(delivery == "reference_conditioning_only", "VOICE_BANK_DELIVERY_NOT_IMPLEMENTED")
-    return {"text": job["text"], "voice_id": voice, "bank_profile": selection["profiles"][voice],
-            "delivery": delivery, "identity": identity}
+    # A bank request is shareable receipt metadata, not a mutable alias of
+    # the caller's active producer identity or selection descriptor.
+    return {"text": job["text"], "voice_id": voice,
+            "bank_profile": _decode(canonical(selection["profiles"][voice])),
+            "delivery": delivery, "identity": _decode(canonical(identity))}
 
 
 def validate_native_identity(identity):
@@ -347,8 +350,24 @@ def validate_profile(payload):
             require(all(0 <= v < BANK_AUDIO_VOCAB for v in values), "VOICE_BANK_PROFILE_CODES_RANGE")
 
 
-def decode_profile(payload):
-    """Decode only pinned private bytes. NumPy remains an optional SDK dependency."""
+@dataclass(frozen=True, slots=True)
+class _DecodedProfileSnapshot:
+    """Cache only immutable canonical bytes and fixed shape/dtype metadata."""
+    speaker_bytes: bytes = field(repr=False)
+    codes_bytes: bytes = field(repr=False)
+    codes_shape: tuple[int, int]
+
+    def materialize(self):
+        import numpy as np
+        # A read-only ndarray still permits ordinary shape/dtype assignment.
+        # Each retrieval gets separate array/base metadata backed by immutable
+        # bytes. The canonical dtypes and speaker shape are class invariants.
+        return {"speaker_emb": np.frombuffer(self.speaker_bytes, dtype=np.float32).reshape(BANK_EMBED_DIM),
+                "codes": np.frombuffer(self.codes_bytes, dtype=np.int64).reshape(self.codes_shape)}
+
+
+def decode_profile_snapshot(payload):
+    """Decode only pinned private bytes into an immutable cache snapshot."""
     validate_profile(payload)
     import numpy as np
     try:
@@ -356,11 +375,12 @@ def decode_profile(payload):
             emb = np.asarray(values["speaker_emb"], dtype=np.float32).reshape(BANK_EMBED_DIM)
             codes = np.asarray(values["codes"], dtype=np.int64)
         require(np.isfinite(emb).all() and np.any(emb != 0), "VOICE_BANK_PROFILE_EMBED_INVALID")
-        # A write=False flag on an owning NumPy array is reversible. Cache
-        # the canonical arrays on immutable bytes instead, so ordinary
-        # returned-array/view mutation cannot poison later conditioning.
-        emb = np.frombuffer(emb.tobytes(order="C"), dtype=np.float32).reshape(emb.shape)
-        codes = np.frombuffer(codes.tobytes(order="C"), dtype=np.int64).reshape(codes.shape)
-        return {"speaker_emb": emb, "codes": codes}
+        # No ndarray (owning or view) is retained in the decoded cache.
+        return _DecodedProfileSnapshot(emb.tobytes(order="C"), codes.tobytes(order="C"), tuple(codes.shape))
     except (OSError, EOFError, TypeError, OverflowError, KeyError, zipfile.BadZipFile) as exc:
         raise ValueError("VOICE_BANK_PROFILE_NPY_INVALID") from exc
+
+
+def decode_profile(payload):
+    """Decode a pinned synthetic or private profile to fresh read-only arrays."""
+    return decode_profile_snapshot(payload).materialize()

@@ -276,8 +276,9 @@ def mock_native(tmp_path,monkeypatch):
     """Mock the *effect boundary* only; no SDK engine/real voice/real inference."""
     root,p,m,sel,i=native_selected(tmp_path);calls=[];profile={"speaker_emb":object(),"codes":object()}
     def decode(raw):
-        assert raw==p.read_bytes();bank.validate_profile(raw);calls.append(("decode",bank.digest(raw)));return profile
-    monkeypatch.setattr("ai_commerce.scene_dub.voice_jobs.decode_profile",decode)
+        assert raw==p.read_bytes();bank.validate_profile(raw);calls.append(("decode",bank.digest(raw)))
+        return SimpleNamespace(materialize=lambda:dict(profile))
+    monkeypatch.setattr("ai_commerce.scene_dub.voice_jobs.decode_profile_snapshot",decode)
     class Backend:
         def infer_stream(self,text,**kw):
             calls.append(("bank",text,kw));assert kw=={"voice":profile,**bank.BANK_SAMPLING};yield b"fake-chunk"
@@ -427,8 +428,39 @@ def test_real_numpy_warm_cache_arrays_cannot_be_made_writable(tmp_path):
     assert float(first["speaker_emb"].flat[0])==.5 and int(first["codes"].flat[0])==0
     expected={k:v.tobytes() for k,v in first.items()}
     for arr in first.values():_assert_immutable_numpy_chain(arr,np)
-    first["codes"]=np.full((2,16),123,dtype=np.int64)
+    # Read-only bytes do not freeze ndarray metadata. Ordinary NumPy shape
+    # and dtype assignment must not alter the next request's objects.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore",DeprecationWarning)
+        first["speaker_emb"].shape=(1,192)
+        first["codes"].dtype=np.uint8
+        assert first["codes"].shape==(2,128)
+        first["speaker_emb"].base.shape=(12,16)
     warm=producer.validate_bank_job(job(),i)
+    assert warm["speaker_emb"].shape==(192,) and warm["speaker_emb"].dtype==np.float32
+    assert warm["codes"].shape==(2,16) and warm["codes"].dtype==np.int64
     assert {k:v.tobytes() for k,v in warm.items()}==expected
+    assert all(warm[k] is not first[k] and warm[k].base is not first[k].base for k in warm)
+    first["codes"]=np.full((2,16),123,dtype=np.int64)
+    again=producer.validate_bank_job(job(),i)
+    assert {k:v.tobytes() for k,v in again.items()}==expected
     assert len(producer._bank_profiles)==1
-    for arr in warm.values():_assert_immutable_numpy_chain(arr,np)
+    snapshot=next(iter(producer._bank_profiles.values()))
+    assert type(snapshot.speaker_bytes) is bytes and type(snapshot.codes_bytes) is bytes and snapshot.codes_shape==(2,16)
+    for arr in again.values():_assert_immutable_numpy_chain(arr,np)
+
+
+def test_bank_request_metadata_not_shared_with_active_identity(tmp_path):
+    _,_,_,_,i=native_selected(tmp_path);j=job()
+    stable=_json(request_for(j,i));declared=i[bank.PUBLIC_KEY]["profiles"][VOICE]["profile_bytes"]
+    # Detachment must not change the existing serialized request/cache key.
+    prior_shape={"text":j["text"],"voice_id":VOICE,"bank_profile":i[bank.PUBLIC_KEY]["profiles"][VOICE],
+                 "delivery":"reference_conditioning_only","identity":i}
+    assert stable==_json(prior_shape) and cache_key(j,i)==_digest(_json(prior_shape))
+    returned=request_for(j,i)
+    returned["bank_profile"]["profile_bytes"]+=1
+    assert returned["identity"][bank.PUBLIC_KEY]["profiles"][VOICE]["profile_bytes"]==declared
+    returned["identity"]["model"]="caller-edited-copy"
+    returned["identity"][bank.PUBLIC_KEY]["profiles"][VOICE]["profile_bytes"]+=2
+    assert i["model"]==bank.BANK_MODEL and i[bank.PUBLIC_KEY]["profiles"][VOICE]["profile_bytes"]==declared
+    assert _json(request_for(j,i))==stable
