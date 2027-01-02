@@ -2214,3 +2214,183 @@ def _observe_reframe(direct, tmp_path, study, original, body, notes, review, exp
                                         critique=critic, build_scene=observe)
     if not reaches_builder:
         assert not seen and not (lane._root(owner, key) / "scenes").exists()
+
+
+def _grip(mark, opening, approach, edge, action, result):
+    from ai_commerce.creative.brain_aggregate import LandmarkReveal, SharedGrip
+    from ai_commerce.creative.models import CameraSpec, IdentityContinuity
+
+    item = IdentityContinuity("obj:marked", "OBJECT", mark, (mark,))
+    pair = LandmarkReveal("s1", "s2", item, CameraSpec("Hai tay và dấu", "50mm", "Tĩnh"), action, edge, result)
+    return SharedGrip(pair, IdentityContinuity("left", "CHARACTER", "Người bên trái", ("Tay áo lam",)),
+                      IdentityContinuity("right", "CHARACTER", "Người bên phải", ("Tay áo kem",)),
+                      opening, approach, "Sáng tản", "Cắt trước tiếp xúc", 1.25)
+
+
+def test_shared_grip_observation():
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+
+    grip = _grip("Dấu", "Mở", "Đưa", "Chờ", "Đỡ rồi nhả", "Nhận")
+    with pytest.raises(CreativeValidationError):
+        replace(grip, receiver=grip.giver)
+    with pytest.raises(CreativeValidationError):
+        replace(grip, minimum_seconds=True)
+    args = dict(lesson="AC5-32.v1", question="Ai giữ?")
+    assert SceneStudy.select({}, **args, fit_reason=None, grip=grip) is None
+    study = SceneStudy.select({}, **args, fit_reason="Cần thấy lúc đổi tay", grip=grip)
+    assert study.rationale != replace(study, grip=replace(grip, receiver=grip.giver, giver=grip.receiver)).rationale
+
+
+def _check_grip_rows(grip, spec):
+    scene = spec.scenes[1]
+    lines = tuple(line for line in spec.script if line.scene_id == scene.scene_id)
+    checks = tuple(q for q in spec.qa_expectations if q.target == "scene:s2")
+
+    def row(frame, holders):
+        return ((scene, frame, lines, checks), "obj:marked", holders)
+
+    a, b = frozenset(["left"]), frozenset(["right"])
+    rows = [row(i, holders) for i, holders in enumerate((a, a, a | b, a | b, b, b), 8)]
+    assert grip.observed_span(rows) == (10, 12, 14)
+    assert grip.observed_span([]) is None
+    assert grip.observed_span(rows[2:]) is None
+    assert grip.observed_span(rows[:4]) is None
+    assert grip.observed_span(rows[:2] + rows[4:]) is None
+    for index, (resolved, item, holders) in enumerate(rows):
+        for broken in (((spec.scenes[0], resolved[1], lines, checks), item, holders),
+                       ((scene, True, lines, checks), item, holders),
+                       ((scene, resolved[1], lines, ()), item, holders),
+                       (resolved, "obj:other", holders), (resolved, item, None)):
+            assert grip.observed_span(rows[:index] + [broken] + rows[index + 1:]) is None
+    for holders in ((a, b), (a, b, a | b, b), (b, a | b, a), (a, a | b, b, a),
+                    (a, frozenset(), b), (a, a | b | {"third"}, b)):
+        assert grip.observed_span([row(i, h) for i, h in enumerate(holders)]) is None
+
+
+@pytest.mark.parametrize("mark,opening,approach,edge,action,result", [
+    ("Đũa chỉ huy có vòng đỏ", "Tay lam giữ đũa bên giá nhạc", "Tay lam đưa đũa ngang về tay kem",
+     "Tay lam còn giữ đũa, tay kem mở dưới cán", "Tay kem nắm cán, cả hai giữ hai phía vòng đỏ rồi tay lam buông",
+     "Tay kem một mình nâng đũa, vòng đỏ còn thấy"),
+    ("Chậu cây có quai sọc", "Tay lam giữ chậu bên bệ cửa", "Tay lam đưa chậu ngang tới tay kem",
+     "Tay lam còn giữ quai, tay kem mở dưới đáy", "Tay kem đỡ đáy, cả hai giữ chậu rồi tay lam nhả quai sọc",
+     "Tay kem một mình đỡ chậu, quai sọc rủ xuống"),
+])
+@pytest.mark.parametrize("mode", [
+    "control", "clean", "origin", "payoff", "veto", "wrong_note", "mode", "first_note",
+    "swap", "missing", "hide", "mark", "s0", "approach", "early", "skip", "short", "dim", "lens",
+    "agreed", "wipe", "qa", "cut", "rebind", "reverse", "cut_note", "method",
+])
+def test_shared_grip(direct, tmp_path, mark, opening, approach, edge, action, result, mode):
+    from copy import deepcopy
+
+    from ai_commerce.creative.brain_aggregate import SceneStudy
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, _, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    question = "Ai đang giữ vật và ta thấy nó đổi tay bằng cách nào?"
+    grip = _grip(mark, opening, approach, edge, action, result)
+    if mode == "reverse":
+        grip = replace(grip, giver=grip.receiver, receiver=grip.giver)
+    study = SceneStudy.select(task, lesson="AC5-32.v1", question=question, grip=grip,
+                              fit_reason="Cần thấy hai tay cùng giữ trước khi một tay rời")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Theo ánh mắt", "Theo dấu trên vật")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Ánh mắt không thay được bàn tay"
+    body["r2"]["critique"][1]["text"] = "Cần giữ dấu lộ suốt lúc đổi tay"
+    body["r2"]["select"]["rationale"] = "Theo người nhận"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    actors = (grip.pair.landmark, *sorted((grip.giver, grip.receiver), key=lambda actor: actor.identity_id))
+    plan.update(narrative_intention=question, visual_style="Tả thực", lighting_direction=grip.lighting,
+                physics_invariants=["Vật luôn có điểm tựa"], temporal_invariants=["Không lặp động tác"],
+                creative_freedoms=["Màu nền"], identities=[a.to_dict() for a in actors])
+    first, tail = plan["scenes"]
+    for shot in plan["scenes"]:
+        shot.update(visual_style="Tả thực", lighting=grip.lighting, duration_seconds=1.5,
+                    identity_refs=[a.identity_id for a in actors], camera=grip.pair.camera.to_dict())
+    first.update(state_s0=opening, action=approach, state_s1=edge)
+    tail.update(state_s0=edge, action=action, state_s1=result)
+    tail["camera"]["framing"] = "Cận cổ tay kem"
+    plan["transitions"][0].update(kind="cut", notes="Cắt trước tiếp xúc")
+    plan["script"][0]["delivery_notes"] = edge
+    plan["script"][1]["delivery_notes"] = "Theo tay kem"
+    plan["qa_expectations"][0].update(criterion=edge, verification_method="Kiểm tư thế", claim_authority="HYPOTHESIS")
+    body["r3"].update(production_spec=plan, hypotheses=["Cận tay nhận đủ rõ"])
+    original = deepcopy(body)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    tail["camera"]["framing"] = grip.pair.camera.framing
+    plan["script"][1]["delivery_notes"] = result
+    plan["qa_expectations"].append(dict(check_id="grip", target="scene:s2", criterion=result,
+        verification_method="Track obj:marked in one take from left alone through both to right alone", claim_authority="HYPOTHESIS",
+        verification_status="UNVERIFIED"))
+    notes = {"s1": edge, "s2": result}
+    if mode == "wrong_note":
+        notes["s2"] = "Cắt sớm"
+    elif mode == "first_note":
+        notes["s1"] = "Đã buông"
+    elif mode == "swap":
+        plan["identities"][1]["description"] = "Người bên phải"
+    elif mode == "missing":
+        first["identity_refs"].remove("right")
+    elif mode == "hide":
+        tail["identity_refs"].remove("left")
+    elif mode == "mark":
+        plan["identities"][0]["continuity_invariants"] = ["Không dấu"]
+    elif mode == "s0":
+        first["state_s0"] = "Tay kem đã giữ vật"
+    elif mode == "approach":
+        first["action"] = "Ném vật"
+    elif mode == "early":
+        first["state_s1"] = tail["state_s0"] = "Hai tay đã cùng giữ"
+    elif mode == "skip":
+        tail["action"] = "Tay lam buông trước khi tay kem chạm"
+    elif mode == "short":
+        tail["duration_seconds"] = 0.5
+    elif mode == "dim":
+        tail["lighting"] = "Tối đen"
+    elif mode == "lens":
+        tail["camera"]["lens"] = "100mm"
+    elif mode == "agreed":
+        tail["state_s1"] = plan["script"][1]["delivery_notes"] = notes["s2"] = "Tay lam vẫn giữ"
+        plan["qa_expectations"][-1]["criterion"] = notes["s2"]
+    elif mode == "wipe":
+        plan["script"][0]["delivery_notes"] = "Che kín tay"
+    elif mode == "qa":
+        plan["qa_expectations"][-1]["criterion"] = "Có vật"
+    elif mode == "cut":
+        plan["transitions"][0]["kind"] = "dissolve"
+    elif mode == "method":
+        plan["qa_expectations"][-1]["verification_method"] = "Chỉ so khung cuối"
+    elif mode == "cut_note":
+        plan["transitions"][0]["notes"] = "Cắt lúc đang đổi tay"
+
+    args = dict(baseline=wire(original), scene_id="s2", critique=lambda _: None if mode == "veto" else notes)
+    if mode == "rebind":
+        other = replace(study, grip=replace(grip, minimum_seconds=0.5))
+        with pytest.raises(CreativeValidationError, match="selection mismatch"):
+            other.preflight(task, candidate=wire(body), **args)
+        return
+    spec = ProductionPackageSpec.from_dict(plan)
+    if mode in ("swap", "missing", "hide", "mark", "s0", "approach", "early", "skip",
+                "short", "dim", "lens", "agreed", "wipe", "qa", "cut", "reverse", "method", "cut_note"):
+        plain = replace(study, grip=None)
+        alternate = deepcopy(body)
+        alternate["r2"]["select"]["rationale"] = plain.rationale
+        alternate["r3"]["hypotheses"] = [plain.rationale]
+        assert plain.preflight(task, candidate=wire(alternate), **args)(spec) == notes
+        with pytest.raises(CreativeValidationError, match="grip"):
+            study.preflight(task, candidate=wire(body), **args)
+        return
+    review = study.preflight(task, candidate=wire(body), **args)
+    if mode == "clean":
+        _check_grip_rows(grip, spec)
+    expected = ("Cận cổ tay kem" if mode == "control" else grip.pair.camera.framing, "obj:marked", edge)
+    objective = "EDITORIAL_REVEAL" if mode == "mode" else "ACTION_LED"
+    _observe_reframe(direct, tmp_path, study, original, body, notes, review, expected, mode, objective)

@@ -372,18 +372,109 @@ class ReframeIntent:
 
 
 @dataclass(frozen=True, slots=True)
-class _ReframeReview:
+class SharedGrip:
+    """Optional direct handoff with the entire change of holder in shot two.
+
+    Reuse the fixed-view landmark pair for the marked object. The action
+    names the shared hold and release. Editorial truth needs separate review.
+    """
+
+    pair: LandmarkReveal
+    giver: IdentityContinuity
+    receiver: IdentityContinuity
+    opening: str
+    approach: str
+    lighting: str
+    cut_note: str
+    minimum_seconds: float
+
+    def __post_init__(self):
+        _need(type(self.pair) is LandmarkReveal and type(self.pair.camera) is CameraSpec,
+              "invalid grip pair")
+        roles = (self.pair.landmark, self.giver, self.receiver)
+        _need(all(type(role) is IdentityContinuity for role in roles)
+              and tuple(role.kind for role in roles) == ("OBJECT", "CHARACTER", "CHARACTER")
+              and len({role.identity_id for role in roles}) == 3, "invalid grip roles")
+        for field in ("opening", "approach", "lighting", "cut_note"):
+            require_text(getattr(self, field), field)
+        _need(type(self.minimum_seconds) in (int, float) and 0 < self.minimum_seconds < float("inf"),
+              "invalid grip duration")
+
+    @property
+    def verification_method(self):
+        a, b = self.giver.identity_id, self.receiver.identity_id
+        return f"Track {self.pair.landmark.identity_id} in one take from {a} alone through both to {b} alone"
+
+    def _has_check(self, checks):
+        return any(q.target == f"scene:{self.pair.payoff}" and q.criterion == self.pair.result
+                   and q.claim_authority == "HYPOTHESIS" and q.verification_method == self.verification_method
+                   for q in checks)
+
+    def matches(self, spec):
+        if not self.pair._matches(spec):
+            return False
+        scenes = {s.scene_id: s for s in spec.scenes}
+        first, last = scenes[self.pair.origin], scenes[self.pair.payoff]
+        return (self._has_check(spec.qa_expectations) and spec.transitions[first.order - 1].notes == self.cut_note
+                and first.state_s0 == self.opening and first.action == self.approach
+                and first.lighting == last.lighting == self.lighting
+                and last.duration_seconds >= self.minimum_seconds
+                and all(person in spec.identities and person.identity_id in first.identity_refs
+                        and person.identity_id in last.identity_refs for person in (self.giver, self.receiver)))
+
+    def observed_span(self, rows):
+        """One reviewed take, indexed by direct_scene_at_frame within the payoff.
+
+        Each row is (direct_scene_at_frame result, marked object ID, frozenset of
+        visible holder IDs or None). Supply the whole event, including both
+        solo states. Return first joint, first receiver-only and end-exclusive
+        offsets, or None for missing or contradictory evidence. No inference
+        from proximity, a cut, or a change in screen position.
+        """
+        giver, receiver = self.giver.identity_id, self.receiver.identity_id
+        phases = (frozenset([giver]), frozenset([giver, receiver]), frozenset([receiver]))
+        starts = []
+        previous = None
+        take = None
+        for resolved, item, holders in rows:
+            scene, frame, lines, checks = resolved
+            if take is None:
+                take = scene, lines, checks
+                if (scene.scene_id != self.pair.payoff or not self._has_check(checks)
+                        or scene.action != self.pair.action or scene.state_s0 != self.pair.handoff
+                        or scene.state_s1 != self.pair.result or scene.camera != self.pair.camera
+                        or scene.lighting != self.lighting or scene.duration_seconds < self.minimum_seconds
+                        or not {giver, receiver, self.pair.landmark.identity_id}.issubset(scene.identity_refs)
+                        or [line.delivery_notes for line in lines] != [self.pair.result]):
+                    return None
+            if ((scene, lines, checks) != take or item != self.pair.landmark.identity_id
+                    or type(frame) is not int or frame < 0 or type(holders) is not frozenset
+                    or (previous is not None and frame != previous + 1)):
+                return None
+            if not starts or holders != phases[len(starts) - 1]:
+                if len(starts) == len(phases) or holders != phases[len(starts)]:
+                    return None
+                starts.append(frame)
+            previous = frame
+        if len(starts) == 3:
+            return starts[1], starts[2], previous + 1
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _PairReview:
     """Carry both payoff references into Q2 for this opt-in comparison."""
 
     origin: str
     target: str
-    framing: str
+    target_note: str
     review: Callable
     handoff: str | None = None
+    objective: str | None = None
 
     def __call__(self, spec):
         notes = self.review(spec)
-        if type(notes) is not dict or notes.get(self.target) != self.framing:
+        if type(notes) is not dict or notes.get(self.target) != self.target_note:
             return None
         if self.handoff is not None and notes.get(self.origin) != self.handoff:
             return None
@@ -424,7 +515,7 @@ def _reframe_review(before, after, scene_id, identity_id, review, intent):
     _need(retained == before.qa_expectations and len(after.qa_expectations) == len(retained) + 1
           and replace(before, scenes=tuple(scenes), script=script, qa_expectations=after.qa_expectations) == after,
           "reframe changed the underlying event")
-    return _ReframeReview(origin.scene_id, scene_id, framing, review, intent.handoff if intent else None)
+    return _PairReview(origin.scene_id, scene_id, framing, review, intent.handoff if intent else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,15 +527,17 @@ class SceneStudy:
     question: str
     reason: str
     reframe: ReframeIntent | None = None
+    grip: SharedGrip | None = None
 
     @classmethod
-    def select(cls, record, *, lesson, question, fit_reason, reframe=None):
+    def select(cls, record, *, lesson, question, fit_reason, reframe=None, grip=None):
         """The director evaluates fit against the registered brief. None explicitly abstains."""
         if fit_reason is None:
             return None
         _need(reframe is None or type(reframe) is ReframeIntent, "invalid reframe intent")
+        _need(grip is None or (type(grip) is SharedGrip and reframe is None), "invalid grip selection")
         return cls(_hash(record), require_text(lesson, "versioned lesson"),
-                   require_text(question, "viewer question"), require_text(fit_reason, "brief fit"), reframe)
+                   require_text(question, "viewer question"), require_text(fit_reason, "brief fit"), reframe, grip)
 
     @staticmethod
     def with_q2(study_review, *, report, scene_id, objective_mode, carry_from=None):
@@ -474,8 +567,9 @@ class SceneStudy:
             if (submitted.get("objective_mode") != objective_mode or submitted.get("spec_sha256") != _hash(spec.to_dict())
                     or type(refs) is not list or scene_id not in refs):
                 return None
-            if isinstance(study_review, _ReframeReview) and (
+            if isinstance(study_review, _PairReview) and (
                 scene_id != study_review.target or study_review.origin not in refs
+                or (study_review.objective is not None and objective_mode != study_review.objective)
             ):
                 return None
             notes = study_review(spec)
@@ -696,6 +790,8 @@ class SceneStudy:
     @property
     def rationale(self):
         basis = f"[{self.lesson}] {self.question} — {self.reason}"
+        if self.grip is not None:
+            return f"{basis} [grip:{_hash(asdict(self.grip))}]"
         if self.reframe is None:
             return basis
         return f"{basis} [reframe:{_hash(asdict(self.reframe))}]"
@@ -709,6 +805,8 @@ class SceneStudy:
         directly to with_q2 so it can check both payoff references.
         A reframe selected before R2 supplies the identity and checks both
         drafts against that intent, even if all revised notes agree.
+        A grip instead checks the candidate against the planned exchange.
+        Keep the returned callable intact for ACTION_LED Q2.
         Return a notes callback bound to the exact proposed spec. For direct local
         work use with_q2 with the authored report. The caller must still obtain normal owner acceptance, A04 readback and editorial critique.
         """
@@ -762,6 +860,11 @@ class SceneStudy:
                 return None
             return critique(spec)
 
+        if self.grip is not None:
+            pair = self.grip.pair
+            _need(reframe_identity is None and scene_id == pair.payoff and self.grip.matches(after),
+                  "grip diverged from brief")
+            return _PairReview(pair.origin, scene_id, pair.result, review, pair.handoff, "ACTION_LED")
         if self.reframe is not None:
             _need(reframe_identity is None or reframe_identity == self.reframe.identity.identity_id,
                   "reframe identity contradicts brief")
