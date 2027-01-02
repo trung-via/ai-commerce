@@ -356,7 +356,11 @@ def decode_profile(payload):
             emb = np.asarray(values["speaker_emb"], dtype=np.float32).reshape(BANK_EMBED_DIM)
             codes = np.asarray(values["codes"], dtype=np.int64)
         require(np.isfinite(emb).all() and np.any(emb != 0), "VOICE_BANK_PROFILE_EMBED_INVALID")
-        emb.setflags(write=False); codes.setflags(write=False)
+        # A write=False flag on an owning NumPy array is reversible. Cache
+        # the canonical arrays on immutable bytes instead, so ordinary
+        # returned-array/view mutation cannot poison later conditioning.
+        emb = np.frombuffer(emb.tobytes(order="C"), dtype=np.float32).reshape(emb.shape)
+        codes = np.frombuffer(codes.tobytes(order="C"), dtype=np.int64).reshape(codes.shape)
         return {"speaker_emb": emb, "codes": codes}
     except (OSError, EOFError, TypeError, OverflowError, KeyError, zipfile.BadZipFile) as exc:
         raise ValueError("VOICE_BANK_PROFILE_NPY_INVALID") from exc

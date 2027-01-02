@@ -249,7 +249,16 @@ def test_actual_numpy_load_on_synthetic_npz_only():
     assert result["codes"].shape==(2,16) and result["codes"].dtype==np.int64
     assert np.array_equal(result["codes"],np.arange(32).reshape(2,16))
     assert not result["speaker_emb"].flags.writeable and not result["codes"].flags.writeable
+    for arr in result.values():_assert_immutable_numpy_chain(arr,np)
     assert np.array_equal(bank.decode_profile(profile_zip())["codes"],result["codes"])
+    # Preserve logical row order and exact canonical dtypes across valid
+    # alternate shape/endian/Fortran order input, not just native C arrays.
+    out=BytesIO();expected=np.arange(32,dtype=np.int64).reshape(2,16)
+    np.savez_compressed(out,speaker_emb=np.full((1,192),.25,dtype=">f8"),codes=np.asfortranarray(expected.astype(">i8")))
+    alternate=bank.decode_profile(out.getvalue())
+    assert alternate["speaker_emb"].shape==(192,) and alternate["speaker_emb"].dtype==np.float32
+    assert alternate["codes"].dtype==np.int64 and np.array_equal(alternate["codes"],expected)
+    for arr in alternate.values():_assert_immutable_numpy_chain(arr,np)
 
 
 def native_selected(tmp_path):
@@ -387,3 +396,39 @@ def test_native_warm_decoded_cache_never_bypasses_exact_selection(tmp_path,monke
     with pytest.raises(ValueError,match="SELECTION_FACTORY_REQUIRED"):
         generate_jobs([b],tmp_path/"no-cache-2",tmp_path/"no-out-2",producer,i2)
     assert len(calls)==2 and not (tmp_path/"no-cache-2").exists() and not (tmp_path/"no-out-2").exists()
+
+
+def _assert_immutable_numpy_chain(array,np):
+    assert array.flags.c_contiguous and not array.flags.writeable
+    # Setting write=True on the returned view or any NumPy ancestor must
+    # fail; the ultimate backing store is immutable rather than just flagged.
+    for initial in (array,array.view(),array.reshape(-1),np.asarray(array)):
+        current=initial
+        while isinstance(current,np.ndarray):
+            assert not current.flags.writeable
+            with pytest.raises(ValueError):current.setflags(write=True)
+            with pytest.raises(ValueError):current.flat[0]=123
+            current=current.base
+        assert isinstance(current,(bytes,memoryview)) and memoryview(current).readonly
+    separate=array.copy();assert separate.flags.writeable and not np.shares_memory(separate,array)
+    separate.flat[0]=123
+
+
+def test_real_numpy_warm_cache_arrays_cannot_be_made_writable(tmp_path):
+    np=pytest.importorskip("numpy")
+    # Actual decoder + real NumPy, synthetic selected profile only. No SDK,
+    # backend/session, voice store or inference is invoked.
+    _,_,_,sel,i=native_selected(tmp_path)
+    producer=LocalVieNeuProducer.__new__(LocalVieNeuProducer)
+    producer.identity=i;producer._bank_selection=sel;producer._bank_profiles={}
+    first=producer.validate_bank_job(job(),i)
+    assert first["speaker_emb"].shape==(192,) and first["speaker_emb"].dtype==np.float32
+    assert first["codes"].shape==(2,16) and first["codes"].dtype==np.int64
+    assert float(first["speaker_emb"].flat[0])==.5 and int(first["codes"].flat[0])==0
+    expected={k:v.tobytes() for k,v in first.items()}
+    for arr in first.values():_assert_immutable_numpy_chain(arr,np)
+    first["codes"]=np.full((2,16),123,dtype=np.int64)
+    warm=producer.validate_bank_job(job(),i)
+    assert {k:v.tobytes() for k,v in warm.items()}==expected
+    assert len(producer._bank_profiles)==1
+    for arr in warm.values():_assert_immutable_numpy_chain(arr,np)
