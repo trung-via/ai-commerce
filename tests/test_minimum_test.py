@@ -1942,6 +1942,32 @@ def _assert_a13_fixture_chain(real_tree, selected, path, *, contract_owner=None)
     assert entry["binding"]["candidate_files"][path] == real_tree.files[path]
 
 
+def _assert_a13_reviewed_downstream(real_tree, selected, path):
+    """Witness the legacy test-only imports added by the accepted A03 study fixtures."""
+    tail = ("tests/test_a03_brain_acceptance.py", "tests/test_direct_local_lifecycle.py", path)
+    bridge = "tests/test_a06_a03_package_bridge.py"
+    chains = {
+        "a04": ("tests/test_a03_a04_integration.py", *tail),
+        "flow-production-plan": ("tests/test_a03_flow_plan.py", *tail),
+        "onebrain-journey-index": ("tests/test_journey_index.py", *tail),
+        "real01-package-bridge": (bridge, *tail),
+        "real01-m6-audio-srt": ("tests/test_a06_m6_audio_srt_assisted.py", bridge, *tail),
+        "real01-a08-assisted": ("tests/test_a08_a03_distribution.py", bridge, *tail),
+        "a03-brain-aggregate": tail,
+    }
+    assert set(chains) - {"a04"} <= real_tree.persisted_names
+    for name, chain in chains.items():
+        group = next(g for g in real_tree.groups if g.name == name)
+        assert chain[0] in group.tests
+        mapping = selected["consumer_map"][name]
+        _assert_import_chain(real_tree.graph[0], chain, closure=mapping["closure"])
+        entry = next(e for e in selected["groups"] if e["group"] == name)
+        profile = f"mt01-{name}-tests"
+        assert entry["selected_profile"] == entry["binding"]["registered_profile"] == profile
+        assert entry["binding"]["argv"] == real_tree.registry[profile]
+        assert entry["binding"]["candidate_files"][path] == real_tree.files[path]
+
+
 def test_reviewed_map_contains_exact_real_paths_and_all_current_python_test_families(real_tree):
     declared = [p for g in real_tree.groups for p in (*g.paths, *g.tests, *g.consumers, *g.contracts)]
     assert set(declared) <= real_tree.files.keys()
@@ -2059,6 +2085,9 @@ def test_real_known_component_uses_exact_registered_companion(real_tree, monkeyp
             real_tree, selected, path, ("src/ai_commerce/hostops_v3/personal.py", path),
         )
         _assert_a13_fixture_chain(real_tree, selected, path)
+    elif path == "tests/test_a13_evidence_pack.py":
+        assert groups - {expected} <= real_tree.persisted_names | {"a04"}
+        _assert_a13_reviewed_downstream(real_tree, selected, path)
     else:
         assert groups - {expected} <= real_tree.persisted_names
     for entry in selected["groups"]:
@@ -2210,8 +2239,21 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
         assert scene.name in real_tree.persisted_names and scene_test in scene.tests
         scene_binding = next(e["binding"] for e in selected["groups"] if e["group"] == scene.name)
         assert scene_binding["candidate_files"][path] == real_tree.files[path]
+        # The opt-in bank preview test imports the production facade, whose
+        # orchestrator imports both M05 sources. Three edges: legacy only.
+        bank = next(g for g in real_tree.groups if g.name == "scene-dub-voice-bank")
+        bank_test = "tests/test_scene_dub_voice_bank.py"
+        bank_chain = [bank_test, "src/ai_commerce/production_orchestration/__init__.py", orchestrator, path]
+        assert bank.name in real_tree.persisted_names
+        assert bank.tests == (bank_test,)
+        assert set(bank.consumers) == {"src/ai_commerce/scene_dub/voice_jobs.py", "src/ai_commerce/scene_dub/consumer.py"}
+        _assert_import_chain(real_tree.graph[0], bank_chain, closure=selected["consumer_map"][bank.name]["closure"])
+        bank_entry = next(e for e in selected["groups"] if e["group"] == bank.name)
+        assert bank_entry["selected_profile"] == bank_entry["binding"]["registered_profile"] == "mt01-scene-dub-voice-bank-tests"
+        assert bank_entry["binding"]["argv"] == real_tree.registry["mt01-scene-dub-voice-bank-tests"]
+        assert bank_entry["binding"]["candidate_files"][path] == real_tree.files[path]
     else:
-        assert "scene-dub" not in selected["selected_groups"]
+        assert not {"scene-dub", "scene-dub-voice-bank"} & set(selected["selected_groups"])
 
     if v21:
         # V2.1 bounds imports to two edges. The schema reaches the A03
@@ -2354,7 +2396,7 @@ def test_a10_m05_selects_a03_consumer_with_only_reviewed_closure(real_tree, monk
     assert {publication, owner_local} <= set(selected["affected_paths"])
     expected.update(runner_consumers | real01_cli_owners | {"training-publication", "training-objective-grader",
                                                            "onebrain-journey-index", "onebrain-method-snapshot",
-                                                            "direct-local-lifecycle", "flow-production-plan", "scene-dub"})
+                                                            "direct-local-lifecycle", "flow-production-plan", "scene-dub", "scene-dub-voice-bank"})
     assert set(selected["selected_groups"]) == expected
     assert selected["reason_codes"] == []
     # Creative's production import and CLI smoke still reach the bridge
@@ -3474,7 +3516,11 @@ def test_a13_mapping_and_registry_are_exact_and_do_not_waive_future_coverage(rea
     path = "tests/test_a13_evidence_pack.py"
     persisted = real_plan(real_tree, monkeypatch, path, acs=("A13.affiliate-release",))
     assert not persisted["fallback"]
-    assert persisted["selected_groups"] == ["a13", "direct-local-lifecycle", "scene-dub"]
+    assert persisted["selected_groups"] == [
+        "a04", "a13", "flow-production-plan", "onebrain-journey-index", "direct-local-lifecycle",
+        "real01-package-bridge", "real01-m6-audio-srt", "real01-a08-assisted", "scene-dub", "a03-brain-aggregate",
+    ]
+    _assert_a13_reviewed_downstream(real_tree, persisted, path)
     direct_test = "tests/test_direct_local_lifecycle.py"
     scene_test = "tests/test_scene_dub_consumer.py"
     _assert_import_chain(real_tree.graph[0], [direct_test, path])
