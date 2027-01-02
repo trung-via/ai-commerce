@@ -733,6 +733,155 @@ def test_script_first_invalid_settings_do_not_create_scenes(direct, tmp_path):
     assert calls == ["critique", *assets]
 
 
+@pytest.mark.parametrize("question,start,verb,end", [
+    ("Gạt xong chốt còn nằm trong khe không?", "Chốt ngoài khe", "Đẩy chốt vào khe", "Chốt nằm trong khe"),
+    ("Nhấc tay lên giấy còn gập không?", "Tờ giấy mở", "Miết nếp gập", "Giấy vẫn gập"),
+])
+@pytest.mark.parametrize("mode", ["visible", "preset", "proxy", "late", "supported", "bounce", "hidden"])
+def test_release_delivery(direct, tmp_path, question, start, verb, end, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, release_gaps, with_release_check
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-15.v1", question=question,
+                              fit_reason="Cần phân biệt vật tự giữ với tay đang giữ")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Chỉ quay phản ứng", "Cận tay và vật")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["critique"][0]["text"] = "Không thấy vật"
+    body["r2"]["critique"][1]["text"] = "Có thể bị tay che"
+    body["r2"]["select"]["rationale"] = "Cắt khi chạm"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tối giản", lighting_direction="Hắt mềm",
+                physics_invariants=["Mặt bàn cố định"], temporal_invariants=["Giữ cùng trục nhìn"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((start, verb, "Tay giữ vật"), ("Cận mặt", "Nhìn xuống", "Mỉm cười"))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                lighting="Hắt mềm", visual_style="Tối giản",
+                                camera=dict(framing=("Tay và vật", "Cận mặt")[i], lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Cắt sang phản ứng")
+    intention = "Nhìn xuống rồi mới cười"
+    plan["script"][0]["delivery_notes"] = "Im lặng. Cắt khi tay còn giữ"
+    plan["script"][1]["delivery_notes"] = "Im lặng. " + intention
+    plan["qa_expectations"][0].update(criterion="Thấy mặt", target="scene:s2", verification_method="Xem s2")
+    body["r3"].update(production_spec=plan, hypotheses=["Cắt khi chạm"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    contact = [False] * 12 + [True] * 20 + [False] * 16
+    result = [False] * 28 + [True] * 20
+    gap, action = {
+        "visible": (None, verb + ", rút tay khỏi vật rồi giữ hình"),
+        "preset": ("setup", "Vật tự chuyển trước lúc chạm. " + verb),
+        "proxy": ("contact", "Chỉ hiện mũi tên thay cho tay"),
+        "late": ("acquired", verb + ", sau khi nhấc tay mới thấy kết quả"),
+        "supported": ("clear", verb + ", tay vẫn giữ"),
+        "bounce": ("retained", verb + ", vật bật lại một nhịp rồi ổn định"),
+        "hidden": ("retained", verb + ", chữ che vật một nhịp"),
+    }[mode]
+    if mode == "preset":
+        result[8:] = [True] * 40
+    elif mode == "late":
+        result[28:32] = [False] * 4
+    elif mode == "supported":
+        contact[32:] = [True] * 16
+    elif mode in ("bounce", "hidden"):
+        result[39] = None if mode == "hidden" else False
+    cue = "Im lặng. " + action + ". Kiểm từ f32 đến hết f47"
+    criterion = end + " khi tay đã rời, liên tục 16 khung ở 24 fps"
+    plan["scenes"][0].update(action=action, state_s1=end)
+    plan["script"][0]["delivery_notes"] = cue
+    plan["qa_expectations"].append(dict(check_id="release1", target="scene:s1", criterion=criterion,
+        verification_method="Kiểm riêng tiếp xúc và kết quả từng khung trước khi cắt",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": criterion, "s2": intention}
+    track = dict(contact=contact, result=result, touch=12, clear=32, hold=16,
+                 contact_kind="graphic" if mode == "proxy" else "physical")
+    gaps = release_gaps(**track)
+    assert gaps == (() if gap is None else (gap,))
+
+    def critique(spec):
+        if spec.script[0].delivery_notes != cue or spec.scenes[0].action != action:
+            return None
+        return notes
+
+    card = dict(scene_id="s1", check_id="release1", fps=24, **track)
+    guarded = with_release_check(critique, **card)
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1", critique=guarded)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode == "visible" else None
+    assert review(old) is None and review(current) == expected
+    assert critique(current) == notes
+    if mode == "visible":
+        for change in (dict(check_id="qa1"), dict(scene_id="s2"), dict(fps=25)):
+            assert with_release_check(critique, **dict(card, **change))(current) is None
+        result[39] = None
+        assert with_release_check(critique, **card)(current) is None
+        assert review(current) == notes
+    first = current.scenes[0]
+
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert review(loaded) == expected
+    timeline = lane.bridge._timeline(loaded, 24)
+    assert timeline[0]["duration_frames"] == timeline[1]["start_frame"] == 48
+    assert timeline[0]["script_segments"][0]["delivery_notes"] == cue
+    if mode == "visible":
+        # Same timing and script with a foreign visual must not inherit this review.
+        other = replace(first, state_s1="Vật đã bị thay")
+        swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
+        assert lane.bridge._timeline(swapped, 24) == timeline
+        assert review(swapped) is None
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        assert seen == ["s1"] and scene == first and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
+def test_release_requires_valid_window():
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, release_gaps
+
+    card = dict(contact_kind="physical", contact=[False, True, False], result=[False, True, True], touch=1, clear=2, hold=1)
+    assert release_gaps(**card) == ()
+    assert release_gaps(**dict(card, contact_kind="unknown")) == ("contact",)
+    for change in (dict(contact_kind="other"), dict(contact=[False, 1, False]), dict(result=[]), dict(touch=True),
+                   dict(touch=0), dict(clear=1), dict(hold=0), dict(hold=2)):
+        with pytest.raises(CreativeValidationError):
+            release_gaps(**dict(card, **change))
+
+
 def test_script_first_m6_validation_before_effect_and_valid_retry(direct, tmp_path):
     from test_a06_m6_audio_srt_assisted import wav, captions
     owner, key, assets, grants = prepare(direct, tmp_path)
