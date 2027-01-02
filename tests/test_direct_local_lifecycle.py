@@ -308,6 +308,161 @@ def test_direct_owner_manifest_registers_new_source_test_and_existing_consumer()
     assert result["status"] == "VALIDATED_DATA_ONLY_NOT_VERIFICATION_PASS"
 
 
+def test_activity_interiors_and_boundary():
+    from fractions import Fraction
+    from ai_commerce.creative.brain_aggregate import CreativeValidationError, activity_contrast
+
+    # Unequal interiors. A change at the edit alone must not count.
+    edges = [(11, False), (12, True), (13, False), (14, False)]
+    args = dict(start=10, pivot=12, stop=15, changes=edges)
+    assert activity_contrast(**args) == (0, 0, True)
+    edges[1:] = [(12, None), (13, True), (14, None)]
+    assert activity_contrast(**args) == (Fraction(1, 2), 1, None)
+    edges[0] = (11, None)
+    assert activity_contrast(**args) == (Fraction(-1, 2), 1, None)
+    for change in (dict(start=True), dict(start=-1), dict(pivot=11), dict(stop=13),
+                   dict(changes=edges[:-1]), dict(changes=edges[::-1]),
+                   dict(changes=edges[:3] + [(14, 1)]), dict(changes=edges[:3] + [(13, True)])):
+        with pytest.raises(CreativeValidationError):
+            activity_contrast(**dict(args, **change))
+
+
+@pytest.mark.parametrize("question,initial,original,revision,result,reaction,end,target", [
+    ("Vé có chuyển từ đứng yên sang trượt không?", "Đầu vé sát khe", "Vé trượt từ đầu cảnh",
+     "Giữ đầu vé ở khe rồi cho chạy một mạch", "Vé nằm trên khay",
+     "Người mua nhấc vé", "Khay trống", "mép vé so với khe"),
+    ("Xe có chuyển từ đứng yên sang lăn không?", "Xe sau vạch", "Xe lăn ngay từ đầu",
+     "Xe đứng sau vạch rồi lăn thẳng tới đệm", "Xe sát đệm",
+     "Tay nhấc xe", "Đệm còn tại chỗ", "trục bánh trước so với vạch"),
+])
+@pytest.mark.parametrize("mode", ["run", "cut", "busy", "uncertain", "sparse", "strobe", "settle"])
+def test_activity_direct_delivery(direct, tmp_path, mode, question, initial, original, revision,
+                                  result, reaction, end, target):
+    from fractions import Fraction
+    from ai_commerce.creative.brain_aggregate import SceneStudy, activity_contrast, with_still_start
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-13.v1", question=question,
+                              fit_reason=f"Đối chiếu lúc chờ và lúc chạy của {target}")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, title in zip(body["r2"]["explore"], ("Cắt sang kết quả", "Theo chuyển động")):
+        draft.update(title=title, premise=question, visual_direction=title)
+    body["r2"]["critique"][0]["text"] = "Dễ mất diễn biến"
+    body["r2"]["critique"][1]["text"] = "Có thể bị che"
+    body["r2"]["select"]["rationale"] = "Một góc máy"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Quan sát", lighting_direction="Hắt mềm",
+                physics_invariants=["Hướng sáng cố định"], temporal_invariants=["Vật dừng trước cảnh tiếp"],
+                creative_freedoms=["Màu nền"])
+    for i, (a, b, c) in enumerate(((initial, original, result), (result, reaction, end))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=a, action=b, state_s1=c,
+                                 lighting="Hắt mềm", visual_style="Quan sát",
+                                 camera=dict(framing=("Trọn đường đi", "Trung cảnh")[i], lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ trục")
+    for line in plan["script"]:
+        line["delivery_notes"] = "Im lặng, theo vật"
+    plan["qa_expectations"][0].update(criterion="Thấy vật", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Theo vật"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    plan["scenes"][0]["action"] = revision
+    # Planned edge values, not measurements. The destination frame labels each edge.
+    patterns = {"run": "0"*17 + "1" + "1"*29, "cut": "0"*17 + "1" + "0"*29,
+                "busy": "1"*47, "uncertain": "0"*17 + "1" + "1"*14 + "?"*15,
+                "sparse": "0"*17 + "1" + "1?"*14 + "1",
+                "strobe": "0"*17 + "1" + "10"*14 + "1", "settle": "0"*17 + "1"*26 + "0"*4}
+    cue = f"Im lặng. Theo {target}. Chờ 0,75 s, chạy một lượt rồi dừng. 24 fps, f1–47 (0 đứng, 1 đổi, ? chưa rõ) {patterns[mode]}"
+    criterion = f"{target} đứng yên [0,18), đổi tại f18, tỷ lệ đổi tăng ít nhất 1/2 trong [18,48), không khởi động lại"
+    plan["script"][0]["delivery_notes"] = cue
+    plan["qa_expectations"].append(dict(check_id="activity1", target="scene:s1", criterion=criterion,
+        verification_method="24 fps, count within-span pairs only, inspect f17 to f18 separately",
+        claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": criterion, "s2": "Kiểm vật dừng trước khi nhấc"}
+
+    def critique(spec):
+        first, second = spec.scenes
+        if (first.state_s1 != second.state_s0 or first.duration_seconds * 24 != 48
+                or spec.script[0].delivery_notes != cue):
+            return None
+        # This brief also asks for one run. Density alone cannot prove continuity.
+        tail = spec.script[0].delivery_notes.split()[-1][17:]
+        if "?" in tail or "01" in tail:
+            return None
+        return notes
+
+    values = {"0": False, "1": True, "?": None}
+    edges = [(i, values[v]) for i, v in enumerate(cue.split()[-1], 1)]
+    card = dict(scene_id="s1", check_id="activity1", fps=24, pivot=18,
+                changes=edges, minimum_gain=Fraction(1, 2))
+    # Baseline direction starts in motion and has no still interior.
+    continuous = [(i, True) for i in range(1, 48)]
+    assert activity_contrast(start=0, pivot=18, stop=48, changes=continuous) == (0, 0, True)
+    guarded = with_still_start(critique, **card)
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s1", critique=guarded)
+    assert review(old) is None
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode in ("run", "settle") else None
+    assert review(current) == expected
+    assert review(replace(current, scenes=old.scenes)) is None
+    if mode == "run":
+        from ai_commerce.creative.brain_aggregate import CreativeValidationError
+
+        for change in (dict(scene_id="s2"), dict(check_id="missing"), dict(fps=25)):
+            assert with_still_start(critique, **dict(card, **change))(current) is None
+        for gain in (0.5, True, Fraction(0), Fraction(3, 2)):
+            with pytest.raises(CreativeValidationError):
+                with_still_start(critique, **dict(card, minimum_gain=gain))
+        for index, value in ((1, None), (1, True), (18, False), (18, None)):
+            saved = edges[index - 1]
+            edges[index - 1] = (index, value)
+            assert with_still_start(critique, **card)(current) is None
+            assert review(current) == notes
+            edges[index - 1] = saved
+    if mode in ("sparse", "strobe"):
+        assert with_still_start(lambda spec: notes, **card)(current) == notes
+        assert review(current) is None
+    if mode == "uncertain":
+        assert activity_contrast(start=0, pivot=18, stop=48, changes=edges) == (Fraction(14, 29), 1, True)
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    assert review(ProductionPackageSpec.from_dict(package["spec"])) == expected
+
+    class InputObserved(Exception):
+        pass
+
+    def observe(scene, lines, note, folder):
+        assert scene == first and note == criterion and lines[0].delivery_notes == cue
+        assert lines == tuple(s for s in current.script if s.scene_id == "s1")
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                            critique=review, build_scene=observe)
+        assert not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=24,
+                                        critique=review, build_scene=observe)
+
+
 def test_owner_product_advisory_editorial_forward_and_portable_rejection(tmp_path, monkeypatch):
     from ai_commerce.product import build_evidence_pack, write_evidence_pack
     from ai_commerce.product.pack import project_product_advisory
