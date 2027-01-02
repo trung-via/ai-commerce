@@ -64,3 +64,7 @@ Bản minh họa SHA-256 5148838d6966ffebe3b507f1be94d8050c445d62f23f723c470f892
 - Mốc vỏ [256,295)×[249,285) lệch tối đa 2 mức xám so f72. Vùng ngón minh họa [155,181)×[199,226) dò dịch nguyên x −10…12, y −9…35 theo sai số trung bình cho biên độ 6×22 px. So cách 36 frame trùng 107/108 cặp. Hai cửa sổ lân cận cho cùng biên độ nhưng số trùng giảm còn 102 và 106. Không dùng tính lặp để xác nhận tay thật.
 
 Q5 sửa phép đo bằng cách giữ riêng mốc vỏ, mốc nội dung và vị trí khung, trả chưa xác định khi mất mẫu, kiểm lại bằng mắt. Ảnh chuột tĩnh kèm bảng chạy không chứng minh thao tác. Muốn chứng minh cần thấy tiếp xúc tay, mốc bánh xoay rồi bảng phản ứng. Không sửa bản MX hoặc gắn bài mới hồi cứu. Chưa có Q4 A/B, Q5 trên phim mới, số liệu Q6 hay bằng chứng hiệu quả.
+
+## Kiểm tra phạm vi
+
+[Run đầu](https://github.com/trung-via/ai-commerce/actions/runs/53248788622) dừng HOLD_MAPPING trước pytest vì tệp riêng chưa có owner và test riêng chưa đăng ký. Đưa LandmarkReveal vào creative/brain_aggregate.py cùng SceneStudy, đặt test_landmark_reveal ngay cạnh fixture direct trong tests/test_a03_brain_acceptance.py. Giữ nguyên mapping, kiểm đủ 40 ca trên bản tích hợp và thử ghép cục bộ với #2821 dbed68eb. Không cập nhật nhánh đó.
