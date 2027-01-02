@@ -1917,11 +1917,9 @@ def test_reframed_event(direct, tmp_path, prop, setup, push, edge, finish, resul
 
     from ai_commerce.creative.brain_aggregate import SceneStudy
     from ai_commerce.creative.models import ProductionPackageSpec
-    from ai_commerce.production_orchestration import direct_local_lifecycle as lane
     from test_a03_upgrade_v11 import production_spec_payload
-    from test_direct_local_lifecycle import q2_fixture
 
-    owner, key, store, _, _ = direct
+    owner, key, _, _, _ = direct
     task = m.register_a03_direct_task(owner, key)
     question = "Qua mép khuất rồi, vật đi đâu?"
     study = SceneStudy.select(task, lesson="AC5-29.v1", question=question,
@@ -2007,13 +2005,166 @@ def test_reframed_event(direct, tmp_path, prop, setup, push, edge, finish, resul
             study.preflight(task, reframe_identity=anchor, **args)
         return
     review = study.preflight(task, reframe_identity=anchor, **args)
+    plain = study.preflight(task, **args)
+    expected = ("Phía gửi" if mode == "control" else view, anchor, edge)
+    _observe_reframe(direct, tmp_path, study, original, body, notes, review, expected, mode, "ACTION_LED", plain)
+
+
+def test_reframe_intent_is_optional_and_bound_to_the_choice():
+    from ai_commerce.creative.brain_aggregate import ReframeIntent, SceneStudy
+    from ai_commerce.creative.models import CameraSpec, IdentityContinuity
+
+    choice = ReframeIntent("s2", IdentityContinuity("obj:a", "OBJECT", "Rèm", ("Tua",)),
+                           CameraSpec("Cận tay", "50mm", "Tĩnh"), "Chờ", "Nắm", "Mềm", "Toàn sân", "Khép", "Vén", "Mở", 1.25)
+    args = dict(lesson="AC5-31.v1", question="Ra mắt gì?")
+    assert SceneStudy.select({}, **args, fit_reason=None, reframe=choice) is None
+    plain = SceneStudy.select({}, **args, fit_reason="Thấy tỷ lệ")
+    assert plain.rationale == "[AC5-31.v1] Ra mắt gì? — Thấy tỷ lệ"
+    with pytest.raises(CreativeValidationError):
+        SceneStudy.select({}, **args, fit_reason="Thấy tỷ lệ", reframe={})
+    with pytest.raises(CreativeValidationError):
+        replace(choice, reveal=" CẬN  TAY ")
+    for invalid in (False, True, 0, -1, float("inf"), float("nan")):
+        with pytest.raises(CreativeValidationError):
+            replace(choice, minimum_seconds=invalid)
+    pinned = replace(plain, reframe=choice)
+    assert pinned.rationale != replace(pinned, reframe=replace(choice, minimum_seconds=1.5)).rationale
+
+
+@pytest.mark.parametrize("prop,setup,action,edge,finish,result,opening,view", [
+    ("Ruy băng chấm trắng", "Dải đỏ căng", "Hai lưỡi kéo tiến sát chấm trắng",
+     "Kéo chạm cạnh chấm trắng", "Cắt một lần, hai đầu dải rủ xuống",
+     "Lộ kệ chỉ có một lọ tiêu", "Cận kéo và chấm trắng", "Thấy cả kệ tiêu và hai đầu dải đỏ"),
+    ("Màn có tua vàng", "Màn nhung khép", "Hai tay đeo găng nắm hai mép màn",
+     "Hai mép còn chạm nhau ở tua vàng", "Hai tay vén màn sang hai bên",
+     "Lộ chiếc bánh quy duy nhất trên đĩa", "Cận tay và tua vàng", "Thấy đĩa bánh giữa hai vạt màn"),
+])
+@pytest.mark.parametrize("mode", [
+    "control", "clean", "origin", "payoff", "veto", "wrong_note",
+    "synced", "early", "control_drift", "wrong_join", "wrong_result", "other_target", "other_identity",
+    "origin_cue", "origin_note", "rebound", "block", "switch", "pan", "short", "spoiler", "lighting", "start_drift",
+])
+def test_planned_reframe(direct, tmp_path, prop, setup, action, edge, finish, result, opening, view, mode):
+    from copy import deepcopy
+
+    from ai_commerce.creative.brain_aggregate import ReframeIntent, SceneStudy
+    from ai_commerce.creative.models import CameraSpec, IdentityContinuity, ProductionPackageSpec
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    owner, key, _, _, _ = direct
+    task = m.register_a03_direct_task(owner, key)
+    question = "Màn ra mắt long trọng này dành cho thứ gì?"
+    anchor = "obj:ceremony"
+    intent = ReframeIntent(
+        target="s1" if mode == "other_target" else "s2", identity=IdentityContinuity(anchor, "OBJECT", prop, (prop,)),
+        opening=CameraSpec(opening, "50mm", "Tĩnh"), reveal=view, handoff=edge, action=finish, result=result,
+        opening_state=setup, opening_action=action, lighting="Sáng xiên", minimum_seconds=1.25,
+    )
+    study = SceneStudy.select(task, lesson="AC5-31.v1", question=question, reframe=intent,
+                              fit_reason=f"Giữ nghi thức rồi lộ quy mô thật. {opening} → {view}")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+    for draft, option in zip(body["r2"]["explore"], ("Theo nghi thức", "Cho thấy hết ngay")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Đừng cắt mất dấu nối"
+    body["r2"]["critique"][1]["text"] = "Đoán ra quá sớm"
+    body["r2"]["select"]["rationale"] = "Giữ cận cảnh đến hết"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Trang trọng", lighting_direction="Sáng xiên",
+                physics_invariants=["Vải rủ theo trọng lực"], temporal_invariants=["Không lặp hành động"],
+                creative_freedoms=["Màu nền"], identities=[
+                    dict(identity_id=anchor, kind="OBJECT", description=prop, continuity_invariants=[prop]),
+                    dict(identity_id="obj:table", kind="OBJECT", description="Bàn", continuity_invariants=["Gỗ"])])
+    first, tail = plan["scenes"]
+    for shot in plan["scenes"]:
+        shot.update(visual_style="Trang trọng", lighting="Sáng xiên", duration_seconds=1.5,
+                    identity_refs=[anchor, "obj:table"], camera=dict(framing=opening, lens="50mm", movement="Tĩnh"))
+    first.update(state_s0=setup, action=action, state_s1=edge)
+    tail.update(state_s0=edge, action=finish, state_s1=result)
+    plan["transitions"][0].update(kind="cut", notes="Giữ mốc trên vải")
+    plan["script"][0]["delivery_notes"] = edge
+    plan["script"][1]["delivery_notes"] = "Giữ cận"
+    plan["qa_expectations"][0].update(criterion=edge, verification_method="Kiểm dấu", claim_authority="HYPOTHESIS")
+    body["r3"].update(production_spec=plan, hypotheses=["Cận tay đủ rõ"])
+    if mode == "start_drift":
+        first["state_s0"] = "Sản phẩm lộ rõ ngay từ đầu"
+    elif mode == "spoiler":
+        first["action"] = "Đưa sản phẩm ra trước rồi giấu lại"
+    elif mode == "lighting":
+        tail["lighting"] = "Tắt hết đèn, nền đen không thấy sản phẩm"
+    elif mode == "block":
+        tail["action"] = "Tay vẫn che kín toàn bộ vật"
+    elif mode == "switch":
+        plan["identities"][0]["description"] = "Khăn không dấu"
+    elif mode == "pan":
+        first["camera"]["movement"] = tail["camera"]["movement"] = "Lia sang bức tường trống"
+    elif mode == "short":
+        tail["duration_seconds"] = 0.125
+    elif mode == "origin_cue":
+        plan["script"][0]["delivery_notes"] = "Cho thấy hết ngay"
+    elif mode == "early":
+        first["camera"]["framing"] = "Toàn cảnh đã lộ vật"
+    elif mode == "wrong_join":
+        first["state_s1"] = tail["state_s0"] = "Tay đã buông"
+    elif mode == "wrong_result":
+        tail["state_s1"] = "Chỉ thấy tay"
+    original = deepcopy(body)
+    if mode == "control_drift":
+        original["r3"]["production_spec"]["scenes"][1]["camera"]["framing"] = "Chéo từ trên"
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    cue = "Vẫn nhìn cận tay, không thấy vật" if mode == "synced" else view
+    tail["camera"]["framing"] = plan["script"][1]["delivery_notes"] = cue
+    plan["qa_expectations"].append(dict(check_id="context", target="scene:s2", criterion=tail["state_s1"],
+        verification_method="Kiểm tỷ lệ và dấu cũ", claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    notes = {"s1": "Khác" if mode == "origin_note" else edge,
+             "s2": "Sai góc" if mode == "wrong_note" else cue}
+
+    def check(candidate):
+        return None if mode == "veto" else notes
+
+    args = dict(baseline=wire(original), candidate=wire(body), scene_id="s2", critique=check)
+    spec = ProductionPackageSpec.from_dict(plan)
+    if mode == "rebound":
+        other = replace(study, reframe=replace(intent, reveal="Đổi góc sau R2"))
+        with pytest.raises(CreativeValidationError, match="selection mismatch"):
+            other.preflight(task, **args)
+        return
+    if mode in ("synced", "early", "control_drift", "wrong_join", "wrong_result", "other_target",
+                "other_identity", "origin_cue", "block", "switch", "pan", "short", "spoiler", "lighting", "start_drift"):
+        if mode == "other_identity":
+            args["reframe_identity"] = "obj:table"
+        loose = replace(study, reframe=None)
+        alternative = deepcopy(body)
+        alternative["r2"]["select"]["rationale"] = loose.rationale
+        alternative["r3"]["hypotheses"] = [loose.rationale]
+        assert loose.preflight(task, **dict(args, candidate=wire(alternative), reframe_identity=anchor))(spec) == notes
+        with pytest.raises(CreativeValidationError, match="reframe"):
+            study.preflight(task, **args)
+        return
+    review = study.preflight(task, **args)
+    expected = (opening if mode == "control" else view, anchor, edge)
+    _observe_reframe(direct, tmp_path, study, original, body, notes, review, expected, mode, "EDITORIAL_REVEAL")
+
+
+def _observe_reframe(direct, tmp_path, study, original, body, notes, review, expected, mode, objective, plain=None):
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from ai_commerce.production_orchestration import direct_local_lifecycle as lane
+    from test_direct_local_lifecycle import q2_fixture
+
+    owner, key, store, _, _ = direct
+    framing, anchor, edge = expected
+    spec = ProductionPackageSpec.from_dict(body["r3"]["production_spec"])
     # One accepted answer per isolated task, even in the unmodified control arm.
     control = mode == "control"
     if control:
         body = original
         spec = ProductionPackageSpec.from_dict(body["r3"]["production_spec"])
         assert review(spec) is None
-        notes = {"s1": edge, "s2": "Giữ máy phía gửi"}
+        notes = {"s1": edge, "s2": spec.script[1].delivery_notes}
 
         def control_review(candidate):
             return notes if candidate == spec else None
@@ -2029,13 +2180,13 @@ def test_reframed_event(direct, tmp_path, prop, setup, push, edge, finish, resul
     assert (study.rationale in package["hypotheses"]) == (not control)
     loaded = ProductionPackageSpec.from_dict(package["spec"])
     assert loaded == spec
-    report = q2_fixture(owner, key, loaded, setup, mode="ACTION_LED")
+    report = q2_fixture(owner, key, loaded, spec.scenes[0].state_s0, mode=objective)
     report["scene_notes"] = notes
     if mode in ("origin", "payoff"):
         report["criteria"]["objective_action_or_information_payoff"]["scene_refs"] = ["s2" if mode == "origin" else "s1"]
-    options = dict(report=report, objective_mode="ACTION_LED", scene_id="s2")
-    if mode in ("origin", "wrong_note"):
-        assert study.with_q2(study.preflight(task, **args), **options)(loaded) == report
+    options = dict(report=report, objective_mode=objective, scene_id="s2")
+    if plain is not None and mode in ("origin", "wrong_note"):
+        assert study.with_q2(plain, **options)(loaded) == report
     critic = study.with_q2(review, **options)
     reaches_builder = control or mode == "clean"
     assert critic(loaded) == (report if reaches_builder else None)
@@ -2050,7 +2201,7 @@ def test_reframed_event(direct, tmp_path, prop, setup, push, edge, finish, resul
         assert note == notes[scene.scene_id] and lines == (spec.script[scene.order - 1],)
         if scene.scene_id == "s2":
             assert seen == ["s1", "s2"] and lines[0].delivery_notes == notes["s2"]
-            assert scene.camera.framing == ("Phía gửi" if control else view)
+            assert scene.camera.framing == framing
             assert anchor in scene.identity_refs and scene.state_s0 == edge
             assert [s["start_frame"] for s in lane.bridge._timeline(loaded, 24)] == [0, 36]
             raise InputObserved

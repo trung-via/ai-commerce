@@ -1,6 +1,6 @@
 """Pure creative-owner validation for one A03 aggregate, not transport proof."""
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import unicodedata
 
 from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
@@ -341,6 +341,37 @@ def _matched_result_pair(spec, notes, origin, payoff):
 
 
 @dataclass(frozen=True, slots=True)
+class ReframeIntent:
+    """Choose a fixed-light pair before R2. The minimum covers the second shot only.
+
+    Framing changes at the cut. Keep lens, movement and light matched.
+    Inspect the actual edit separately for occlusion and early spoilers.
+    """
+
+    target: str
+    identity: IdentityContinuity
+    opening: CameraSpec
+    opening_state: str
+    opening_action: str
+    lighting: str
+    reveal: str
+    handoff: str
+    action: str
+    result: str
+    minimum_seconds: float
+
+    def __post_init__(self):
+        _need(type(self.identity) is IdentityContinuity and type(self.opening) is CameraSpec,
+              "reframe needs an identity and camera")
+        _need(type(self.minimum_seconds) in (int, float) and 0 < self.minimum_seconds < float("inf"),
+              "invalid reframe minimum")
+        for field in ("target", "opening_state", "opening_action", "lighting", "reveal", "handoff", "action", "result"):
+            require_text(getattr(self, field), field)
+        _need(_norm(self.opening.framing).split() != _norm(self.reveal).split(),
+              "reframe needs distinct views")
+
+
+@dataclass(frozen=True, slots=True)
 class _ReframeReview:
     """Carry both payoff references into Q2 for this opt-in comparison."""
 
@@ -348,15 +379,18 @@ class _ReframeReview:
     target: str
     framing: str
     review: Callable
+    handoff: str | None = None
 
     def __call__(self, spec):
         notes = self.review(spec)
         if type(notes) is not dict or notes.get(self.target) != self.framing:
             return None
+        if self.handoff is not None and notes.get(self.origin) != self.handoff:
+            return None
         return notes
 
 
-def _reframe_review(before, after, scene_id, identity_id, review):
+def _reframe_review(before, after, scene_id, identity_id, review, intent):
     """Allow only the changed view, its direction and one new result check."""
     require_text(identity_id, "shared identity")
     shot = next(s for s in after.scenes if s.scene_id == scene_id)
@@ -367,6 +401,15 @@ def _reframe_review(before, after, scene_id, identity_id, review):
     _need(identity_id in origin.identity_refs and identity_id in shot.identity_refs
           and origin.state_s1 == shot.state_s0, "reframe lost event continuity")
     framing = shot.camera.framing
+    if intent is not None:
+        _need(scene_id == intent.target and intent.identity in after.identities
+              and origin.camera == before.scenes[i].camera == intent.opening and framing == intent.reveal
+              and origin.state_s0 == intent.opening_state and origin.action == intent.opening_action
+              and origin.lighting == shot.lighting == intent.lighting
+              and shot.state_s0 == intent.handoff and shot.action == intent.action and shot.state_s1 == intent.result
+              and shot.duration_seconds >= intent.minimum_seconds
+              and [s.delivery_notes for s in after.script if s.scene_id == origin.scene_id] == [intent.handoff],
+              "reframe diverged from brief")
     _need(_norm(framing) not in (_norm(origin.camera.framing), _norm(before.scenes[i].camera.framing)),
           "reframe needs a different view")
     checks = [q for q in after.qa_expectations if q not in before.qa_expectations]
@@ -381,7 +424,7 @@ def _reframe_review(before, after, scene_id, identity_id, review):
     _need(retained == before.qa_expectations and len(after.qa_expectations) == len(retained) + 1
           and replace(before, scenes=tuple(scenes), script=script, qa_expectations=after.qa_expectations) == after,
           "reframe changed the underlying event")
-    return _ReframeReview(origin.scene_id, scene_id, framing, review)
+    return _ReframeReview(origin.scene_id, scene_id, framing, review, intent.handoff if intent else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,14 +435,16 @@ class SceneStudy:
     lesson: str
     question: str
     reason: str
+    reframe: ReframeIntent | None = None
 
     @classmethod
-    def select(cls, record, *, lesson, question, fit_reason):
+    def select(cls, record, *, lesson, question, fit_reason, reframe=None):
         """The director evaluates fit against the registered brief. None explicitly abstains."""
         if fit_reason is None:
             return None
+        _need(reframe is None or type(reframe) is ReframeIntent, "invalid reframe intent")
         return cls(_hash(record), require_text(lesson, "versioned lesson"),
-                   require_text(question, "viewer question"), require_text(fit_reason, "brief fit"))
+                   require_text(question, "viewer question"), require_text(fit_reason, "brief fit"), reframe)
 
     @staticmethod
     def with_q2(study_review, *, report, scene_id, objective_mode, carry_from=None):
@@ -650,7 +695,10 @@ class SceneStudy:
 
     @property
     def rationale(self):
-        return f"[{self.lesson}] {self.question} — {self.reason}"
+        basis = f"[{self.lesson}] {self.question} — {self.reason}"
+        if self.reframe is None:
+            return basis
+        return f"{basis} [reframe:{_hash(asdict(self.reframe))}]"
 
     def preflight(self, record, *, baseline, candidate, scene_id, critique, reframe_identity=None):
         """Compare uncommitted alternatives. Never persist or alter the one original answer.
@@ -659,6 +707,8 @@ class SceneStudy:
         pair. Use that framing as the delivery and critic note, and the
         resulting state as the new QA criterion. Pass the returned callable
         directly to with_q2 so it can check both payoff references.
+        A reframe selected before R2 supplies the identity and checks both
+        drafts against that intent, even if all revised notes agree.
         Return a notes callback bound to the exact proposed spec. For direct local
         work use with_q2 with the authored report. The caller must still obtain normal owner acceptance, A04 readback and editorial critique.
         """
@@ -712,8 +762,12 @@ class SceneStudy:
                 return None
             return critique(spec)
 
+        if self.reframe is not None:
+            _need(reframe_identity is None or reframe_identity == self.reframe.identity.identity_id,
+                  "reframe identity contradicts brief")
+            reframe_identity = self.reframe.identity.identity_id
         if reframe_identity is not None:
-            return _reframe_review(before, after, scene_id, reframe_identity, review)
+            return _reframe_review(before, after, scene_id, reframe_identity, review, self.reframe)
         return review
 
 
