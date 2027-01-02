@@ -3432,6 +3432,107 @@ def pr_ci_module():
 
 
 @pytest.fixture
+def actual_pr_merge_basis(tmp_path):
+    """A real Git merge commit whose event base was formerly main."""
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(tmp_path), *args], stderr=subprocess.PIPE).decode().strip()
+    git("init", "-q")
+    git("config", "user.name", "MT01 basis test")
+    git("config", "user.email", "mt01-basis@example.invalid")
+    (tmp_path / "base.txt").write_text("event base")
+    git("add", ".");git("commit", "-qm", "event base")
+    event_base = git("rev-parse", "HEAD")
+    (tmp_path / "main.txt").write_text("main advance")
+    git("add", ".");git("commit", "-qm", "main advance")
+    tested_base = git("rev-parse", "HEAD")
+    git("checkout", "--detach", event_base)
+    (tmp_path / "pr.txt").write_text("candidate change")
+    git("add", ".");git("commit", "-qm", "PR head")
+    event_head = git("rev-parse", "HEAD")
+    git("checkout", "--detach", tested_base)
+    git("merge", "--no-ff", "-m", "synthetic pull merge", event_head)
+    merge = git("rev-parse", "HEAD")
+    context = dict(event="pull_request", checkout_sha=merge, ref="refs/pull/42/merge",
+                   pr_number="42", event_head=event_head, event_base=event_base)
+    return git, context, tested_base
+
+
+def test_mt01_pr_basis_equal_and_forward_stale_event(actual_pr_merge_basis, tmp_path, pr_ci_module):
+    git, context, tested_base = actual_pr_merge_basis
+    assert pr_ci_module.resolve_pr_tested_base(tmp_path, **context) == tested_base
+    assert pr_ci_module.resolve_pr_tested_base(
+        tmp_path, **{**context, "event_base":tested_base}) == tested_base
+    assert pr_ci_module.changed_paths(tmp_path, tested_base)[0] == {"pr.txt"}
+    assert pr_ci_module.changed_paths(tmp_path, context["event_base"])[0] == {"main.txt","pr.txt"}
+
+
+@pytest.mark.parametrize(("field","value","reason"), [
+    ("event","push","EVENT_INVALID"),("ref","refs/heads/main","EVENT_INVALID"),
+    ("ref","refs/pull/43/merge","EVENT_INVALID"),("pr_number","042","EVENT_INVALID"),
+    ("checkout_sha","0"*40,"CHECKOUT_MISMATCH"),("event_head","0"*40,"PARENTS_INVALID"),
+    ("event_base","0"*40,"BASE_NOT_FORWARD"),
+])
+def test_mt01_pr_basis_rejects_wrong_context(actual_pr_merge_basis, tmp_path, pr_ci_module, field, value, reason):
+    _, context, _ = actual_pr_merge_basis
+    with pytest.raises(ValueError, match=reason):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context, field:value})
+
+
+def test_mt01_pr_basis_rejects_nonancestor_and_wrong_parent_count_or_order(
+        actual_pr_merge_basis, tmp_path, pr_ci_module):
+    git, context, tested_base = actual_pr_merge_basis
+    with pytest.raises(ValueError, match="BASE_NOT_FORWARD"):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context, "event_base":context["event_head"]})
+    tree = git("rev-parse", "HEAD^{tree}")
+    reversed_merge = git("commit-tree", tree, "-p", context["event_head"], "-p", tested_base,
+                         "-m", "reversed parents")
+    git("checkout", "--detach", reversed_merge)
+    with pytest.raises(ValueError, match="PARENTS_INVALID"):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context,"checkout_sha":reversed_merge})
+    git("checkout", "--detach", tested_base)
+    with pytest.raises(ValueError, match="PARENTS_INVALID"):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context,"checkout_sha":tested_base})
+    octopus = git("commit-tree", tree, "-p", tested_base, "-p", context["event_head"],
+                  "-p", context["event_base"], "-m", "three parents")
+    git("checkout", "--detach", octopus)
+    with pytest.raises(ValueError, match="PARENTS_INVALID"):
+        pr_ci_module.resolve_pr_tested_base(tmp_path, **{**context,"checkout_sha":octopus})
+
+
+def test_mt01_pr_basis_one_output_and_fail_closed(actual_pr_merge_basis, tmp_path, monkeypatch,
+                                                  pr_ci_module, capsys):
+    _, context, tested_base = actual_pr_merge_basis
+    out = tmp_path / "github-output"
+    monkeypatch.setattr(pr_ci_module,"ROOT",tmp_path)
+    for key,value in (("GITHUB_EVENT_NAME",context["event"]),("GITHUB_SHA",context["checkout_sha"]),
+                      ("GITHUB_REF",context["ref"]),("MT01_CI_PR_NUMBER",context["pr_number"]),
+                      ("MT01_CI_PR_HEAD_SHA",context["event_head"]),
+                      ("MT01_CI_EVENT_BASE_SHA",context["event_base"]),("GITHUB_OUTPUT",str(out))):
+        monkeypatch.setenv(key,value)
+    assert pr_ci_module.write_pr_tested_base()==0
+    assert out.read_text()=="tested_base_sha="+tested_base+"\n"
+    assert "MT01_PR_EVENT_BASE_STALE=true" in capsys.readouterr().out
+    monkeypatch.setenv("GITHUB_REF","refs/heads/main")
+    assert pr_ci_module.write_pr_tested_base()==3
+    assert out.read_text()=="tested_base_sha="+tested_base+"\n"
+    monkeypatch.setenv("GITHUB_REF",context["ref"])
+    monkeypatch.delenv("GITHUB_OUTPUT")
+    assert pr_ci_module.write_pr_tested_base()==3
+
+
+def test_mt01_pr_basis_workflow_uses_one_output_and_preserves_push():
+    workflow=(ROOT/".github/workflows/ef02-tests.yml").read_text(encoding="utf-8")
+    assert workflow.count("id: basis")==1
+    assert "if: github.event_name == 'pull_request' && steps.ef02_proof.outputs.verified != 'true' && steps.reuse.outputs.skip_pytest != 'true'" in workflow
+    assert workflow.count("MT01_CI_BASE_SHA: ${{ steps.basis.outputs.tested_base_sha }}")==2
+    assert workflow.count('--base "${{ steps.basis.outputs.tested_base_sha }}"')==1
+    assert workflow.count("github.event.pull_request.base.sha")==1
+    assert "MT01_CI_EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}" in workflow
+    assert "MT01_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}" not in workflow
+
+
+@pytest.fixture
 def checked_ci_fixture(tmp_path, monkeypatch, pr_ci_module):
     import hashlib
 
