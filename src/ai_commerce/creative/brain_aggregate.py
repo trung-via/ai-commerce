@@ -1,5 +1,6 @@
 """Pure creative-owner validation for one A03 aggregate, not transport proof."""
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 import unicodedata
 
 from ai_commerce.core.provenance import canonical_bytes, sha256_bytes
@@ -318,6 +319,71 @@ def direct_a03_r3_records(record, observation_sha256, r2_sha256, parsed_r3):
     return pkg, r3
 
 
+def _matched_result_pair(spec, notes, origin, payoff):
+    """Only for two consecutive silent shots with the same framing and explicit result cues."""
+    if spec.audio.mode != "SILENCE":
+        return False
+    for first, second, cut in zip(spec.scenes, spec.scenes[1:], spec.transitions):
+        if (first.scene_id, second.scene_id) != (origin, payoff):
+            continue
+        if cut.kind != "cut" or first.state_s1 != second.state_s0 or first.camera != second.camera:
+            return False
+        for shot in (first, second):
+            cue = shot.state_s1
+            deliveries = [line.delivery_notes for line in spec.script if line.scene_id == shot.scene_id]
+            if notes.get(shot.scene_id) != cue or deliveries != [cue]:
+                return False
+            if not any(q.target == f"scene:{shot.scene_id}" and q.criterion == cue
+                       and q.claim_authority == "HYPOTHESIS" for q in spec.qa_expectations):
+                return False
+        return True
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class _ReframeReview:
+    """Carry both payoff references into Q2 for this opt-in comparison."""
+
+    origin: str
+    target: str
+    framing: str
+    review: Callable
+
+    def __call__(self, spec):
+        notes = self.review(spec)
+        if type(notes) is not dict or notes.get(self.target) != self.framing:
+            return None
+        return notes
+
+
+def _reframe_review(before, after, scene_id, identity_id, review):
+    """Allow only the changed view, its direction and one new result check."""
+    require_text(identity_id, "shared identity")
+    shot = next(s for s in after.scenes if s.scene_id == scene_id)
+    i = shot.order - 1
+    _need(i > 0 and after.transitions[i - 1].kind == "cut" and after.audio.mode == "SILENCE",
+          "reframe needs a silent cut")
+    origin = after.scenes[i - 1]
+    _need(identity_id in origin.identity_refs and identity_id in shot.identity_refs
+          and origin.state_s1 == shot.state_s0, "reframe lost event continuity")
+    framing = shot.camera.framing
+    _need(_norm(framing) not in (_norm(origin.camera.framing), _norm(before.scenes[i].camera.framing)),
+          "reframe needs a different view")
+    checks = [q for q in after.qa_expectations if q not in before.qa_expectations]
+    _need(len(checks) == 1 and checks[0].target == f"scene:{scene_id}"
+          and checks[0].claim_authority == "HYPOTHESIS" and checks[0].criterion == shot.state_s1,
+          "reframe needs a result check")
+    scenes = list(before.scenes)
+    scenes[i] = replace(scenes[i], camera=replace(scenes[i].camera, framing=framing))
+    _need(sum(s.scene_id == scene_id for s in before.script) == 1, "reframe needs one direction")
+    script = tuple(replace(s, delivery_notes=framing) if s.scene_id == scene_id else s for s in before.script)
+    retained = tuple(q for q in after.qa_expectations if q != checks[0])
+    _need(retained == before.qa_expectations and len(after.qa_expectations) == len(retained) + 1
+          and replace(before, scenes=tuple(scenes), script=script, qa_expectations=after.qa_expectations) == after,
+          "reframe changed the underlying event")
+    return _ReframeReview(origin.scene_id, scene_id, framing, review)
+
+
 @dataclass(frozen=True, slots=True)
 class SceneStudy:
     """Optional editorial choice before drafting. Never a source ref or a quality verdict."""
@@ -335,15 +401,266 @@ class SceneStudy:
         return cls(_hash(record), require_text(lesson, "versioned lesson"),
                    require_text(question, "viewer question"), require_text(fit_reason, "brief fit"))
 
+    @staticmethod
+    def with_q2(study_review, *, report, scene_id, objective_mode, carry_from=None):
+        """Bind a study's notes to an authored report for the direct lifecycle.
+
+        Keep artistic judgment with the critic. The lifecycle still owns report
+        validation, including package and advisory binding, scores and vetoes.
+        carry_from opts into a matched-camera pair. For this template each
+        shot's result doubles as its silent direction and QA hypothesis.
+        Inspect the actual frames separately for occlusion and identity.
+        """
+        _need(callable(study_review), "missing study review")
+        require_text(scene_id, "study scene")
+        require_text(objective_mode, "study objective")
+        if carry_from is not None:
+            require_text(carry_from, "origin scene")
+            _need(carry_from != scene_id, "origin must precede payoff")
+        frozen = canonical_bytes(json_object(report)) if type(report) is dict else None
+
+        def critique(spec):
+            if frozen is None or type(spec) is not ProductionPackageSpec:
+                return None
+            submitted = read_json(frozen.decode("utf-8"))
+            criteria = submitted.get("criteria")
+            payoff = criteria.get("objective_action_or_information_payoff") if type(criteria) is dict else None
+            refs = payoff.get("scene_refs") if type(payoff) is dict else None
+            if (submitted.get("objective_mode") != objective_mode or submitted.get("spec_sha256") != _hash(spec.to_dict())
+                    or type(refs) is not list or scene_id not in refs):
+                return None
+            if isinstance(study_review, _ReframeReview) and (
+                scene_id != study_review.target or study_review.origin not in refs
+            ):
+                return None
+            notes = study_review(spec)
+            if type(notes) is not dict or scene_id not in notes or notes != submitted.get("scene_notes"):
+                return None
+            if carry_from is not None and (
+                carry_from not in refs or not _matched_result_pair(spec, notes, carry_from, scene_id)
+            ):
+                return None
+            return submitted
+
+        return critique
+
+    @staticmethod
+    def before_caption(study_review, *, scene_id, caption, minimum_seconds, variants=()):
+        """Opt in to a silent visual hold followed by a separate title shot.
+
+        Reject literal spoilers in upstream scene and delivery instructions.
+        A director must still check paraphrases, external assets and rendered
+        frames. The specified hold is a plan, never a measured viewing result.
+        """
+        from fractions import Fraction
+
+        def normalize(value):
+            return " ".join(_norm(value).split())
+
+        _need(callable(study_review), "missing study review")
+        require_text(scene_id, "hold scene")
+        require_text(caption, "caption")
+        _need(type(minimum_seconds) in (int, float) and 0 < minimum_seconds < float("inf"),
+              "invalid minimum hold")
+        _need(type(variants) in (list, tuple), "invalid caption variants")
+        label = normalize(caption)
+        blocked = (label,) + tuple(normalize(require_text(v, "caption variant")) for v in variants)
+
+        def review(spec):
+            if type(spec) is not ProductionPackageSpec or len(spec.scenes) < 3:
+                return None
+            hold, title = spec.scenes[-2:]
+            if (hold.scene_id != scene_id or spec.audio.mode != "SILENCE"
+                    or Fraction(str(hold.duration_seconds)) < Fraction(str(minimum_seconds))
+                    or spec.scenes[-3].state_s1 != hold.state_s0 or title.state_s0 != hold.state_s1
+                    or label not in normalize(title.action)):
+                return None
+            if any(t.kind != "cut" for t in spec.transitions[-2:]):
+                return None
+            notes = study_review(spec)
+            if (type(notes) is not dict or type(notes.get(title.scene_id)) is not str
+                    or normalize(notes[title.scene_id]) != label
+                    or not any(s.scene_id == title.scene_id and normalize(s.delivery_notes or "") == label
+                               for s in spec.script)):
+                return None
+            lines = [s.delivery_notes or "" for s in spec.script if s.scene_id != title.scene_id]
+            lines.extend(notes.get(s.scene_id) for s in spec.scenes[:-1])
+            for scene in spec.scenes[:-1]:
+                lines.extend((scene.state_s0, scene.action, scene.state_s1, scene.lighting,
+                              scene.visual_style, scene.camera.movement, scene.camera.framing, scene.camera.lens))
+            if any(type(line) is not str or any(key in normalize(line) for key in blocked) for line in lines):
+                return None
+            return notes
+
+        return review
+
+    @staticmethod
+    def after_exit(study_review, *, scene_id, departure, cleared, reaction, ending, minimum_seconds):
+        """Optional silent reaction shot immediately after the distraction leaves."""
+        from fractions import Fraction
+
+        _need(callable(study_review), "missing study review")
+        for value in (scene_id, departure, cleared, reaction, ending):
+            require_text(value, "exit direction")
+        _need(_norm(cleared) != _norm(reaction) and type(minimum_seconds) in (int, float)
+              and 0 < minimum_seconds < float("inf"), "invalid exit beat")
+
+        def review(spec):
+            if type(spec) is not ProductionPackageSpec or len(spec.scenes) < 2:
+                return None
+            lead, tail = spec.scenes[-2:]
+            if (tail.scene_id != scene_id or spec.audio.mode != "SILENCE"
+                    or spec.transitions[-1].kind != "cut" or lead.action != departure or lead.state_s1 != cleared
+                    or tail.state_s0 != cleared or tail.action != reaction or tail.state_s1 != ending
+                    or Fraction(str(tail.duration_seconds)) < Fraction(str(minimum_seconds))):
+                return None
+            notes = study_review(spec)
+            if type(notes) is not dict:
+                return None
+            for shot, cue in ((lead, cleared), (tail, reaction)):
+                deliveries = [s.delivery_notes for s in spec.script if s.scene_id == shot.scene_id]
+                if notes.get(shot.scene_id) != cue or deliveries != [cue]:
+                    return None
+            if any(q.target == f"scene:{scene_id}" and q.criterion == reaction
+                   and q.claim_authority == "HYPOTHESIS" for q in spec.qa_expectations):
+                return notes
+            return None
+
+        return review
+
+    def question_across_cut(self, study_review, *, sidecar_sha256):
+        """Opt-in brief: one silent question over two shots, then a clean answer.
+
+        Bind the same file passed to direct local via a live digest callback.
+        Compare to a canonical two-cue UTF-8 SRT, not a second general parser.
+        M6 still owns subtitle validity, custody and scene alignment.
+        """
+        from fractions import Fraction
+
+        _need(callable(study_review) and callable(sidecar_sha256), "missing review or subtitle reader")
+        _need(len(self.question.splitlines()) == 1 and self.question == self.question.strip(),
+              "expected a single line question")
+
+        def clock(ms):
+            seconds, millis = divmod(int(ms), 1000)
+            minutes, seconds = divmod(seconds, 60)
+            hours, minutes = divmod(minutes, 60)
+            return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
+
+        def review(spec):
+            if (type(spec) is not ProductionPackageSpec or spec.narrative_intention != self.question
+                    or spec.audio.mode != "SILENCE" or len(spec.scenes) != 3
+                    or any(t.kind != "cut" for t in spec.transitions)
+                    or tuple(s.scene_id for s in spec.script) != tuple(s.scene_id for s in spec.scenes)):
+                return None
+            first, second, answer = spec.script
+            if first.delivery_notes != self.question or second.delivery_notes != self.question:
+                return None
+            durations = [Fraction(str(s.duration_seconds)) * 1000 for s in spec.scenes[:2]]
+            if any(ms.denominator != 1 for ms in durations):
+                return None
+            cut, end = clock(durations[0]), clock(sum(durations))
+            cues = (f"1\n00:00:00,000 --> {cut}\n{self.question}\n\n"
+                    f"2\n{cut} --> {end}\n{self.question}\n")
+            notes = study_review(spec)
+            if (type(notes) is not dict or any(type(notes.get(s.scene_id)) is not str for s in spec.script)
+                    or self.question not in notes[first.scene_id] or self.question not in notes[second.scene_id]):
+                return None
+
+            def words(text):
+                return " ".join(_norm(text).split())
+
+            last = spec.scenes[-1]
+            if any(words(self.question) in words(value) for value in (
+                    last.action, last.state_s0, last.state_s1, answer.delivery_notes or "", notes[answer.scene_id])):
+                return None
+            if not any(q.target == f"scene:{second.scene_id}" and q.criterion == notes[second.scene_id]
+                       and q.claim_authority == "HYPOTHESIS" and q.verification_status == "UNVERIFIED"
+                       for q in spec.qa_expectations):
+                return None
+            expected = {sha256_bytes(cues.replace("\n", sep).encode("utf-8")) for sep in ("\n", "\r\n")}
+            actual = sidecar_sha256()
+            return notes if type(actual) is str and actual in expected else None
+
+        return review
+
+    def paired_ending(self, record, *, baseline, candidate, alternative, scene_id, intended_result, contrast_result, critique):
+        """Opt-in two-shot silent comparison. Persist only the candidate.
+
+        B retains A's result. A second ending tests the same setup with a
+        different result. The editor judges plausibility and any visual leaks.
+        """
+        _need(callable(critique), "paired ending requires editorial review")
+        require_text(intended_result, "intended result")
+        require_text(contrast_result, "contrast result")
+        self.preflight(record, baseline=baseline, candidate=alternative, scene_id=scene_id, critique=critique)
+
+        def norm(text):
+            return " ".join(_norm(text or "").split())
+
+        def controls(raw, extra):
+            # Work on a fresh decoded copy of each validated wire. Only
+            # the select rationale, hypotheses, ending and its new QA may vary.
+            body = read_json(raw.decode("utf-8"))
+            body["r2"]["select"].pop("rationale")
+            hypotheses = body["r3"].pop("hypotheses")
+            plan = body["r3"]["production_spec"]
+            spec = ProductionPackageSpec.from_dict(plan)
+            if (len(spec.scenes) != 2 or spec.scenes[-1].scene_id != scene_id
+                    or spec.scenes[0].state_s1 != spec.scenes[1].state_s0
+                    or spec.audio.mode != "SILENCE" or any(s.sound_cue for s in spec.scenes)
+                    or tuple(s.scene_id for s in spec.script) != tuple(s.scene_id for s in spec.scenes)
+                    or any(s.speech_mode != "SILENCE" for s in spec.script)):
+                return None
+            last = plan["scenes"][-1]
+            last.pop("action")
+            last.pop("state_s1")
+            plan["script"][-1].pop("delivery_notes", None)
+            if extra:
+                check = plan["qa_expectations"].pop()
+                if (check["target"] != f"scene:{scene_id}" or check["claim_authority"] != "HYPOTHESIS"
+                        or check["verification_status"] != "UNVERIFIED"):
+                    return None
+            return body, hypotheses, spec
+
+        def compare(spec):
+            if not base or not selected or not foil or base[0] != selected[0] or selected[:2] != foil[:2]:
+                return None
+            old, other = base[2], foil[2]
+            if (spec.scenes[-1].state_s1 != intended_result or other.scenes[-1].state_s1 != contrast_result
+                    or old.scenes[-1].state_s1 != spec.scenes[-1].state_s1
+                    or norm(spec.scenes[-1].state_s1) == norm(other.scenes[-1].state_s1)):
+                return None
+            check, contrast = spec.qa_expectations[-1], other.qa_expectations[-1]
+            if (check.check_id != contrast.check_id or check.verification_method != contrast.verification_method
+                    or norm(check.criterion) == norm(contrast.criterion)):
+                return None
+            trio = old, spec, other
+            cues = {norm(p.script[-1].delivery_notes) for p in trio}
+            if len({norm(p.scenes[-1].action) for p in trio}) != 3 or "" in cues or len(cues) != 3:
+                return None
+            notes = critique(spec, other)
+            return notes if type(notes) is dict and notes.get(scene_id) == check.criterion else None
+
+        review = self.preflight(record, baseline=baseline, candidate=candidate, scene_id=scene_id, critique=compare)
+        base = controls(baseline, False)
+        selected = controls(candidate, True)
+        foil = controls(alternative, True)
+        return review
+
     @property
     def rationale(self):
         return f"[{self.lesson}] {self.question} — {self.reason}"
 
-    def preflight(self, record, *, baseline, candidate, scene_id, critique):
+    def preflight(self, record, *, baseline, candidate, scene_id, critique, reframe_identity=None):
         """Compare uncommitted alternatives. Never persist or alter the one original answer.
 
-        Return a critique(spec) callback bound to the exact proposed spec. The caller
-        must still obtain normal owner acceptance, A04 readback and editorial critique.
+        Optionally isolate a new framing of a shared identity in a silent
+        pair. Use that framing as the delivery and critic note, and the
+        resulting state as the new QA criterion. Pass the returned callable
+        directly to with_q2 so it can check both payoff references.
+        Return a notes callback bound to the exact proposed spec. For direct local
+        work use with_q2 with the authored report. The caller must still obtain normal owner acceptance, A04 readback and editorial critique.
         """
         _need(self.binding == _hash(record), "study task changed")
         inputs = direct_a03_inputs(record)
@@ -395,6 +712,8 @@ class SceneStudy:
                 return None
             return critique(spec)
 
+        if reframe_identity is not None:
+            return _reframe_review(before, after, scene_id, reframe_identity, review)
         return review
 
 
@@ -457,3 +776,25 @@ def direct_scene_at_frame(*, original, readiness, manifest, video_sha256, frame_
         start = end
     _need(found is not None and start == video["frame_count"], "review frame outside timeline")
     return found
+
+
+def direct_exit_runs(present, response):
+    """Return (first absent frame, consecutive response frames, censored) per witnessed exit.
+
+    Supply aligned per-frame bool/None observations within one verified window.
+    Offsets are relative to its start. An unknown edge cannot establish an exit.
+    """
+    _need(type(present) in (tuple, list) and type(response) in (tuple, list)
+          and len(present) == len(response) > 0
+          and all(v is None or type(v) is bool for row in (present, response) for v in row),
+          "invalid exit observations")
+    runs = []
+    for start in range(1, len(present)):
+        if present[start - 1] is not True or present[start] is not False:
+            continue
+        stop = start
+        while stop < len(present) and present[stop] is False and response[stop] is True:
+            stop += 1
+        censored = stop == len(present) or (present[stop] is not True and response[stop] is not False)
+        runs.append((start, stop - start, censored))
+    return tuple(runs)
