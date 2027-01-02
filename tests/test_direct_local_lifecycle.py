@@ -46,6 +46,164 @@ def prepare(direct, tmp_path, *, motion=False, static=False):
     return owner, key, assets, grants
 
 
+@pytest.mark.parametrize("early,late,place,move", [
+    ("xe đỏ", "xe xanh", "hai làn đồ chơi", "lăn tới"),
+    ("rèm sọc", "rèm trơn", "hai cửa sổ cạnh nhau", "cuốn lên"),
+])
+@pytest.mark.parametrize("mode", ["clear", "short", "tie", "reverse", "late_end", "no_setup",
+                                  "wrong_duration", "wrong_fps", "threshold", "caption", "camera",
+                                  "stale", "veto", "other_note", "wrong_action"])
+def test_stop_comparison_delivery(direct, tmp_path, early, late, place, move, mode):
+    from ai_commerce.creative.brain_aggregate import SceneStudy, StopComparison
+    from ai_commerce.creative.models import ProductionPackageSpec
+    from test_a03_brain_aggregate import wire
+    from test_a03_upgrade_v11 import production_spec_payload
+
+    question = f"Ở {place}, khi {early} dừng, {late} còn chuyển động không?"
+    owner, key, store, _, _ = direct
+    task = acceptance.register_a03_direct_task(owner, key)
+    study = SceneStudy.select(task, lesson="AC5-20.v1", question=question,
+                              fit_reason="Cần so hai thời điểm dừng trên cùng một đồng hồ")
+    body = _body(task)
+    body["skills_applied"] = ["creative-director", "creative-research-evidence",
+                              "creative-realism-intelligence", "creative-quality-intelligence",
+                              "creative-production-handoff"]
+
+    for draft, option in zip(body["r2"]["explore"], ("Cắt riêng từng vật", "Quan sát đồng thời")):
+        draft.update(title=option, premise=question, visual_direction=option)
+    body["r2"]["critique"][0]["text"] = "Mất mốc thời gian chung"
+    body["r2"]["critique"][1]["text"] = "Cần thấy vật đã dừng cạnh vật đang chạy"
+    body["r2"]["select"]["rationale"] = "Cắt gần để thấy chi tiết"
+    body["r2"]["develop"]["edits"] = {"title": question}
+    plan = production_spec_payload(silent=True).to_dict()
+    plan.update(narrative_intention=question, visual_style="Tối giản", lighting_direction="Hắt mềm",
+                physics_invariants=["Hai đường riêng, không chạm nhau"],
+                temporal_invariants=["Không tua, không lặp"], creative_freedoms=["Màu nền"])
+    intention = f"{early} bên trái và {late} bên phải cùng bắt đầu {move}"
+    moving = f"Cả hai cùng {move}"
+    action = f"{early} dừng trước, {late} tiếp tục {move} rồi mới dừng"
+    criterion = f"Đếm khung cùng chạy, chỉ {late} chạy và cả hai đứng yên, tối thiểu 8/12/6 ở 24 fps"
+    for i, (x, y, z) in enumerate(((place, intention, moving), (moving, f"Bám theo {late}", "Chỉ một vật dừng trong hình"))):
+        plan["scenes"][i].update(duration_seconds=2, state_s0=x, action=y, state_s1=z,
+                                lighting="Hắt mềm", visual_style="Tối giản",
+                                camera=dict(framing=("Toàn", "Cận phải")[i], lens="50mm", movement="Tĩnh"))
+    plan["transitions"][0].update(kind="cut", notes="Giữ trục trái phải và tốc độ")
+    plan["script"][0]["delivery_notes"] = "Im lặng. " + intention
+    plan["script"][1]["delivery_notes"] = "Im lặng. Cận riêng vật bên phải"
+    plan["qa_expectations"][0].update(criterion=intention, target="scene:s1", verification_method="Xem s1")
+    body["r3"].update(production_spec=plan, hypotheses=["Cận riêng"])
+    baseline = wire(body)
+    old = ProductionPackageSpec.from_dict(plan)
+    first_stop, last_stop = {
+        "short": ((8, 17), (28, 42)),
+        "tie": ((8, 24), (24, 42)),
+        "reverse": ((28, 42), (8, 16)),
+        "late_end": ((8, 16), (28, 43)),
+        "no_setup": ((7, 16), (28, 42)),
+    }.get(mode, ((8, 16), (28, 42)))
+    timing = StopComparison(early, late, first_stop, last_stop, 24, 49 if mode == "wrong_duration" else 48)
+    cue = "Im lặng. " + timing.direction()
+    notes = {"s1": intention, "s2": criterion}
+    # Lock the intended comparison independently of the candidate's wording.
+    target = replace(old.scenes[1], action=action, state_s1="Cả hai đứng yên",
+                     camera=replace(old.scenes[1].camera, framing="Thấy cả hai và vạch nền"))
+    written = f"{late} dừng trước, {early} tiếp tục {move} rồi mới dừng" if mode == "wrong_action" else action
+    plan["scenes"][1].update(action=written, state_s1="Cả hai đứng yên",
+                             camera=dict(framing="Thấy cả hai và vạch nền", lens="50mm", movement="Tĩnh"))
+    plan["script"][1]["delivery_notes"] = cue
+    plan["qa_expectations"].append(dict(check_id="stops", target="scene:s2", criterion=criterion,
+        verification_method=timing.direction(), claim_authority="HYPOTHESIS", verification_status="UNVERIFIED"))
+    intended = ProductionPackageSpec.from_dict(plan)
+
+    def critique(spec):
+        if mode == "veto":
+            return None
+        return dict(notes, s2="Chỉ đo bên phải") if mode == "other_note" else notes
+
+    output_fps = 30 if mode == "wrong_fps" else 24
+    minimum = (8, 11, 6) if mode == "threshold" else (8, 12, 6)
+    guarded = timing.guard(critique, minimum=minimum, shot=target,
+                           check=intended.qa_expectations[-1], output_fps=output_fps)
+    if mode == "caption":
+        plan["qa_expectations"][-1]["verification_method"] = "Đọc chữ thay cho chuyển động"
+    if mode == "camera":
+        plan["scenes"][1]["camera"]["framing"] = "Cận phải"
+    if mode == "stale":
+        plan["script"][1]["delivery_notes"] = "Cắt sớm"
+    body["r2"]["select"]["rationale"] = study.rationale
+    body["r3"]["hypotheses"] = [study.rationale]
+    review = study.preflight(task, baseline=baseline, candidate=wire(body), scene_id="s2", critique=guarded)
+    current = ProductionPackageSpec.from_dict(plan)
+    expected = notes if mode == "clear" else None
+    assert review(old) is None and review(current) == expected
+    first, second = current.scenes
+    accepted = acceptance.accept_a03_direct_result(owner, key, **_transfer(tmp_path, body))
+    status, readback, receipt = acceptance.inspect_a04_direct_readiness(owner, key)
+    assert status == "A04_DIRECT_AGGREGATE_READINESS_VERIFIED" and readback == accepted
+    assert not receipt["a04_invoked"] and receipt["package_sha256"] == accepted.package_sha256
+    package = store._read("brain-production-packages", accepted.package_sha256)
+    assert package["r2_receipt_sha256"] == accepted.r2_sha256 and package["spec"] == plan
+    assert study.rationale in package["hypotheses"]
+    loaded = ProductionPackageSpec.from_dict(package["spec"])
+    assert review(loaded) == expected
+    timeline = lane.bridge._timeline(loaded, output_fps)
+    assert timeline[0]["duration_frames"] == timeline[1]["start_frame"] == 2 * output_fps
+    assert timeline[1]["script_segments"][0]["delivery_notes"] == plan["script"][1]["delivery_notes"]
+    if expected:
+        # Same timing and script with a foreign visual must not inherit this review.
+        other = replace(first, state_s1="Vật đã bị thay")
+        swapped = replace(loaded, scenes=(other, loaded.scenes[1]))
+        assert lane.bridge._timeline(swapped, output_fps) == timeline
+        assert review(swapped) is None
+
+    class InputObserved(Exception):
+        pass
+
+    seen = []
+
+    def observe(scene, lines, note, folder):
+        assert lines == tuple(s for s in current.script if s.scene_id == scene.scene_id)
+        seen.append(scene.scene_id)
+        if scene == first:
+            assert note == intention and lines[0].delivery_notes == "Im lặng. " + intention
+            return {"path": str(folder / "unused.png")}
+        assert seen == ["s1", "s2"] and scene == second and note == criterion and lines[0].delivery_notes == cue
+        raise InputObserved
+
+    grants = tuple(replace(owner._grant(), route_id=route) for route in lane.ROUTES)
+    if expected is None:
+        with pytest.raises(OrchestrationError, match="DIRECT_SCRIPT_REVISE"):
+            lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=output_fps,
+                                            critique=review, build_scene=observe)
+        assert not seen and not (lane._root(owner, key) / "scenes").exists()
+        return
+    with pytest.raises(InputObserved):
+        lane.run_direct_local_lifecycle(owner, key, grants=grants, width=720, height=1280, fps=output_fps,
+                                        critique=review, build_scene=observe)
+
+
+def test_stop_comparison_oracle():
+    from itertools import combinations_with_replacement, product
+    from ai_commerce.creative.brain_aggregate import StopComparison
+
+    ranges = tuple(combinations_with_replacement(range(9), 2))
+    for (a, b), (c, d) in product(ranges, repeat=2):
+        card = StopComparison("A", "B", (a, b), (c, d), 24, 8)
+        for minimum in ((1, 2, 1), (2, 1, 3)):
+            def enough(i, j):
+                states = [(k < i, k < j) for k in range(8)]
+                return all(states.count(pair) >= n for pair, n in zip(
+                    ((True, True), (False, True), (False, False)), minimum))
+
+            expected = all(enough(i, j) for i in range(a, b + 1) for j in range(c, d + 1))
+            assert card.guarantees(minimum) == expected
+    good = StopComparison("A", "B", (1, 2), (4, 7), 24, 8)
+    for bad in (replace(good, first=" Ｂ "), replace(good, fps=True), replace(good, frames=8.0),
+                replace(good, first_stop=(True, 2)), replace(good, last_stop=(7, 4))):
+        assert not bad.guarantees((1, 2, 1))
+    assert not good.guarantees((1, 0, 1))
+
+
 def run(owner, key, assets, grants):
     return lane.run_direct_local_lifecycle(owner, key, grants=grants, scene_assets=assets,
                                           width=64, height=96, fps=2, silence=True,
